@@ -1,0 +1,36 @@
+# 个人修改版说明
+
+本仓库是 [noirbizarre/snypr](https://github.com/noirbizarre/snypr) 的个人二创版本，
+基于上游 `main` 分支（提交 `6508309`）修改。原项目作者为 noirbizarre，遵循上游
+许可证（见 `LICENSE`）。所有功劳归原作者，这里只有个人使用习惯上的改动。
+
+## 改动内容
+
+- **中文界面**：新增 `i18n/zh-CN/snypr.ftl`，工具栏提示、选择器提示、通知和报错全部中文。
+- **滚轮切换模式**：截图界面里鼠标在屏幕任意位置滚动，可在全屏 / 屏幕 / 窗口 / 区域之间切换。
+- **单击即截图**：除区域模式外，单击一下直接完成截图；区域模式下快速单击（300ms 内且未拖动）确认，按住超过 300ms 松手不截。
+- **窗口模式高亮**：鼠标下的窗口不再被遮罩盖住，四周压暗，亮区跟随鼠标移动。
+- **模式提示**：屏幕中央用圆角胶囊显示当前截图模式。
+- **提示文字下移**：操作提示移到屏幕下方，避免挡视线。
+- **取消行为**：区域模式有选区时，右键 / Esc 先清除选区重新框，没有选区才退出截图；其他模式下右键 / Esc 直接退出。
+
+## 构建与安装
+
+```bash
+cargo build --release
+install -Dm755 target/release/snypr ~/.local/bin/snypr
+```
+
+然后把 niri 的截图快捷键指向 `~/.local/bin/snypr`：
+
+```kdl
+Mod+Shift+S hotkey-overlay-title="截图" { spawn "/home/你的用户名/.local/bin/snypr" "screenshot"; }
+```
+
+## 同步上游
+
+```bash
+git remote add upstream https://github.com/noirbizarre/snypr
+git fetch upstream
+git merge upstream/main
+```
