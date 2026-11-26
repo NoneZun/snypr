@@ -622,6 +622,7 @@ impl Toolbar {
         let mut delay = None;
         let mut output = None;
 
+        // 工具条自身也能滚动切换（已知可用）。
         // Mode buttons (left section).
         let mut mode_group: Option<gtk4::ToggleButton> = None;
         for entry in spec.modes {
@@ -653,6 +654,28 @@ impl Toolbar {
                 modifiers: gdk4::ModifierType::empty(),
             });
             modes.push((entry.kind, btn, id));
+        }
+
+        // 工具条自身的滚轮切换。
+        {
+            let wheel_modes: Rc<Vec<gtk4::ToggleButton>> =
+                Rc::new(modes.iter().map(|(_, b, _)| b.clone()).collect());
+            if wheel_modes.len() > 1 {
+                let scroll =
+                    gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+                scroll.connect_scroll(move |_, _dx, dy| {
+                    if dy == 0.0 {
+                        return glib::Propagation::Proceed;
+                    }
+                    let btns = &*wheel_modes;
+                    let idx = btns.iter().position(|b| b.is_active()).unwrap_or(0);
+                    let n = btns.len();
+                    let next = if dy > 0.0 { (idx + 1) % n } else { (idx + n - 1) % n };
+                    btns[next].set_active(true);
+                    glib::Propagation::Stop
+                });
+                widget.add_controller(scroll);
+            }
         }
 
         if !spec.modes.is_empty() && !spec.tools.is_empty() {
@@ -1534,6 +1557,43 @@ impl Toolbar {
     /// As a side-effect, the installed key controller also tracks the Shift modifier so the
     /// Capture button can swap its icon between "camera" and "annotate" in real time — giving
     /// users visual feedback that Shift-click will route through Annotate.
+    /// 当前激活的模式（用于"单击即截图"的判断）。
+    pub fn active_mode(&self) -> Option<ModeKind> {
+        self.state
+            .modes
+            .iter()
+            .find(|(_, b, _)| b.is_active())
+            .map(|(k, _, _)| *k)
+    }
+
+    /// 触发一次 Capture，等同于点一下 Capture 按钮。
+    pub fn click_capture(&self) {
+        self.emit(ToolbarAction::Capture);
+    }
+
+    /// 在窗口上挂滚轮：鼠标在屏幕任何位置滚动都能切换截图模式。
+    pub fn install_wheel(&self, target: &impl IsA<gtk4::Widget>) {
+        let btns: Rc<Vec<gtk4::ToggleButton>> =
+            Rc::new(self.state.modes.iter().map(|(_, b, _)| b.clone()).collect());
+        if btns.len() < 2 {
+            return;
+        }
+        let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        // Capture 阶段先拿到滚轮，避免被子控件吃掉。
+        scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        scroll.connect_scroll(move |_, _dx, dy| {
+            if dy == 0.0 {
+                return glib::Propagation::Proceed;
+            }
+            let idx = btns.iter().position(|b| b.is_active()).unwrap_or(0);
+            let n = btns.len();
+            let next = if dy > 0.0 { (idx + 1) % n } else { (idx + n - 1) % n };
+            btns[next].set_active(true);
+            glib::Propagation::Stop
+        });
+        target.add_controller(scroll);
+    }
+
     pub fn install_shortcuts(&self, target: &impl IsA<gtk4::Widget>) {
         let key = gtk4::EventControllerKey::new();
         let toolbar = self.clone();

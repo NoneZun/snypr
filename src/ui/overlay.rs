@@ -724,6 +724,7 @@ fn spawn_monitor_overlay(
     // owns the overlay→toolbar parenting; this window doesn't add the toolbar itself.
     let toolbar = shared.host.toolbar();
     toolbar.install_shortcuts(&window);
+    toolbar.install_wheel(&window);
     let toolbar_widget = toolbar.widget().clone();
     shared.host.register(
         index,

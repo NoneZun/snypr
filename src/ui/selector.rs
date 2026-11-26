@@ -751,7 +751,7 @@ fn spawn_monitor_overlay(
     area.set_hexpand(true);
     area.set_vexpand(true);
 
-    install_drag(&area, &shared.selection, info.index, &shared.areas);
+    install_drag(&area, &shared.selection, info.index, &shared.areas, &shared);
     install_hover_and_click(&area, info.index, shared);
     install_keys(
         &window,
@@ -777,6 +777,26 @@ fn spawn_monitor_overlay(
     let overlay = gtk4::Overlay::new();
     overlay.set_child(Some(&area));
     shared.host.toolbar().install_shortcuts(&window);
+    shared.host.toolbar().install_wheel(&window);
+
+    // 非自由框选模式下，单击就直接截图。
+    {
+        let toolbar = shared.host.toolbar().clone();
+        let click = gtk4::GestureClick::new();
+        click.set_button(gtk4::gdk::BUTTON_PRIMARY);
+        click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        click.connect_released(move |_, n_press, _, _| {
+            eprintln!("[snypr-click] press={n_press} mode={:?}", toolbar.active_mode());
+            if n_press != 1 {
+                return;
+            }
+            if toolbar.active_mode() == Some(ModeKind::Region) {
+                return;
+            }
+            toolbar.click_capture();
+        });
+        window.add_controller(click);
+    }
     shared
         .host
         .register(info.index, info.connector.clone(), &overlay, &window);
@@ -914,6 +934,19 @@ struct SharedState {
     torn_down: TornDown,
 }
 
+/// Region 模式下已经有框时先清掉它（重新框选）；没有框返回 false。
+fn clear_region_if_settled(selection: &SelectionCell, areas: &AreaRegistry) -> bool {
+    let mut s = selection.borrow_mut();
+    if s.mode == ModeKind::Region && s.settled.is_some() {
+        s.clear_region();
+        drop(s);
+        redraw_all(areas);
+        true
+    } else {
+        false
+    }
+}
+
 /// Classify a Region press at widget-local `(x, y)` given the settled rect for the monitor
 /// under the pointer (`None` if that monitor has no settled rect). Handles take priority over
 /// the body (corner-before-edge ordering inherited from [`select::box_handle_at`]); a press
@@ -971,13 +1004,19 @@ fn install_drag(
     selection: &SelectionCell,
     monitor_index: usize,
     areas: &AreaRegistry,
+    shared: &SharedState,
 ) {
     let drag = gtk4::GestureDrag::new();
+    // 按下的时刻，用来区分"点一下"和"按住"。
+    let press_at: Rc<std::cell::RefCell<Option<std::time::Instant>>> =
+        Rc::new(std::cell::RefCell::new(None));
 
     {
         let selection = selection.clone();
         let areas = areas.clone();
+        let press_at_begin = press_at.clone();
         drag.connect_drag_begin(move |g, x, y| {
+            *press_at_begin.borrow_mut() = Some(std::time::Instant::now());
             let mut s = selection.borrow_mut();
             if s.mode != ModeKind::Region {
                 drop(s);
@@ -991,7 +1030,6 @@ fn install_drag(
                 .flatten();
             match classify_region_press(settled, x, y) {
                 RegionPress::New => {
-                    s.clear_region();
                     s.owner = Some(monitor_index);
                     s.start = Some((x, y));
                     s.current = Some((x, y));
@@ -1025,7 +1063,14 @@ fn install_drag(
             };
             let (cx, cy) = (sx + dx, sy + dy);
             match s.drag {
-                Some(RegionDrag::New) => s.current = Some((cx, cy)),
+                Some(RegionDrag::New) => {
+                    if (cx - sx).abs() > 4.0 || (cy - sy).abs() > 4.0 {
+                        if s.settled.is_some() {
+                            s.clear_region();
+                        }
+                    }
+                    s.current = Some((cx, cy));
+                }
                 Some(RegionDrag::Resize { handle, origin }) => {
                     s.settled = Some(select::resize_box(origin, handle, cx, cy));
                 }
@@ -1041,17 +1086,37 @@ fn install_drag(
     {
         let selection = selection.clone();
         let areas = areas.clone();
+        let tx = shared.tx.clone();
+        let finalised = shared.finalised.clone();
+        let windows = shared.windows.clone();
+        let monitors = shared.monitors.clone();
+        let app_weak = shared.app_weak.clone();
+        let host = shared.host.clone();
+        let focus_shutdown = shared.focus_shutdown.clone();
+        let countdown_source = shared.countdown_source.clone();
+        let torn_down = shared.torn_down.clone();
+        let this_index = monitor_index;
         drag.connect_drag_end(move |g, dx, dy| {
             let mut s = selection.borrow_mut();
-            if s.mode != ModeKind::Region || s.owner != Some(monitor_index) {
+            if s.mode != ModeKind::Region || s.owner != Some(this_index) {
                 return;
             }
+            // 在已选的框里单击（没怎么拖动）＝确认截图。
+            let held_ms = press_at
+                .borrow()
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(u128::MAX);
+            let tapped =
+                dx.abs() < 4.0 && dy.abs() < 4.0 && s.settled.is_some() && held_ms < 300;
             if let Some((sx, sy)) = g.start_point() {
                 let (cx, cy) = (sx + dx, sy + dy);
                 match s.drag {
                     Some(RegionDrag::New) => {
-                        s.current = Some((cx, cy));
-                        s.settle_draft();
+                        let moved = dx.abs() > 4.0 || dy.abs() > 4.0;
+                        if moved || s.settled.is_none() {
+                            s.current = Some((cx, cy));
+                            s.settle_draft();
+                        }
                     }
                     Some(RegionDrag::Resize { handle, origin }) => {
                         s.settled = Some(select::resize_box(origin, handle, cx, cy));
@@ -1066,9 +1131,64 @@ fn install_drag(
             s.drag = None;
             drop(s);
             redraw_all(&areas);
+            if tapped {
+                let info = monitors
+                    .borrow()
+                    .iter()
+                    .find(|m| m.index == this_index)
+                    .cloned();
+                if let Some(info) = info {
+                    commit(
+                        &selection,
+                        &tx,
+                        &finalised,
+                        &windows,
+                        &monitors,
+                        &app_weak,
+                        &areas,
+                        &host,
+                        &focus_shutdown,
+                        &countdown_source,
+                        &torn_down,
+                        Some(info),
+                        false,
+                    );
+                }
+            }
         });
     }
     area.add_controller(drag);
+
+    // 右键：有框先清掉，没框就退出截图。
+    {
+        let selection = selection.clone();
+        let areas = areas.clone();
+        let tx = shared.tx.clone();
+        let finalised = shared.finalised.clone();
+        let windows = shared.windows.clone();
+        let host = shared.host.clone();
+        let focus_shutdown = shared.focus_shutdown.clone();
+        let app_weak = shared.app_weak.clone();
+        let countdown_source = shared.countdown_source.clone();
+        let torn_down = shared.torn_down.clone();
+        let right = gtk4::GestureClick::new();
+        right.set_button(gtk4::gdk::BUTTON_SECONDARY);
+        right.connect_pressed(move |_, _, _, _| {
+            if !clear_region_if_settled(&selection, &areas) {
+                cancel(
+                    &tx,
+                    &finalised,
+                    &windows,
+                    &host,
+                    &focus_shutdown,
+                    &app_weak,
+                    &countdown_source,
+                    &torn_down,
+                );
+            }
+        });
+        area.add_controller(right);
+    }
 }
 
 /// Hover tracking + click-to-select for the non-Region modes.
@@ -1235,16 +1355,18 @@ fn install_keys(
     let torn_down = torn_down.clone();
     key.connect_key_pressed(move |_, k, _, modifiers| match k {
         gdk4::Key::Escape => {
-            cancel(
-                &tx,
-                &finalised,
-                &windows,
-                &host,
-                &focus_shutdown,
-                &app_weak,
-                &countdown_source,
-                &torn_down,
-            );
+            if !clear_region_if_settled(&selection, &areas) {
+                cancel(
+                    &tx,
+                    &finalised,
+                    &windows,
+                    &host,
+                    &focus_shutdown,
+                    &app_weak,
+                    &countdown_source,
+                    &torn_down,
+                );
+            }
             glib::Propagation::Stop
         }
         gdk4::Key::Return | gdk4::Key::KP_Enter => {
@@ -1703,6 +1825,17 @@ mod imp {
             let outline_hover = self.style.borrow().outline_hover.to_rgba();
             let label_color = self.style.borrow().label.to_rgba();
 
+            {
+                // 当前截图模式，画在提示上方。
+                let mode_name = match state.mode {
+                    ModeKind::Full => fl!("toolbar-mode-full"),
+                    ModeKind::Screen => fl!("toolbar-mode-screen"),
+                    ModeKind::Window => fl!("toolbar-mode-window"),
+                    ModeKind::Region => fl!("toolbar-mode-region"),
+                };
+                self.draw_mode_badge(snapshot, w, h, &mode_name, &outline);
+            }
+
             match state.mode {
                 ModeKind::Region => {
                     let rect_here = match state.owner {
@@ -1812,7 +1945,43 @@ mod imp {
                     self.draw_hint(snapshot, w, h, &hint, &label_color);
                 }
                 ModeKind::Window => {
-                    snapshot.append_color(&dim_strong, &graphene::Rect::new(0.0, 0.0, w, h));
+                    // 选中的窗口（没有就看悬停的）不盖遮罩，只把四周压暗。
+                    // 鼠标下的窗口优先，没有悬停时才用已选中的那个。
+                    let hole = state
+                        .hover_window
+                        .as_ref()
+                        .and_then(|p| logical_to_local(monitor_index, &p.rect))
+                        .or_else(|| {
+                            state
+                                .selected_window
+                                .as_ref()
+                                .and_then(|p| logical_to_local(monitor_index, &p.rect))
+                        });
+                    match hole {
+                        Some((rx, ry, rw, rh)) => {
+                            let (rx, ry, rw, rh) = (rx as f32, ry as f32, rw as f32, rh as f32);
+                            snapshot.append_color(
+                                &dim_strong,
+                                &graphene::Rect::new(0.0, 0.0, w, ry),
+                            );
+                            snapshot.append_color(
+                                &dim_strong,
+                                &graphene::Rect::new(0.0, ry + rh, w, (h - (ry + rh)).max(0.0)),
+                            );
+                            snapshot.append_color(
+                                &dim_strong,
+                                &graphene::Rect::new(0.0, ry, rx, rh),
+                            );
+                            snapshot.append_color(
+                                &dim_strong,
+                                &graphene::Rect::new(rx + rw, ry, (w - (rx + rw)).max(0.0), rh),
+                            );
+                        }
+                        None => snapshot.append_color(
+                            &dim_strong,
+                            &graphene::Rect::new(0.0, 0.0, w, h),
+                        ),
+                    }
 
                     // Outline the hovered window (thin) and the selected window (thick), each
                     // translated from compositor logical coords into this monitor's
@@ -1872,23 +2041,67 @@ mod imp {
 
     impl SelectorOverlay {
         /// Render a centered hint string near the top of the monitor.
-        fn draw_hint(
+        /// 当前截图模式：屏幕中央的圆角胶囊，白字黑底。
+        fn draw_mode_badge(
             &self,
             snapshot: &gtk4::Snapshot,
             w: f32,
-            _h: f32,
+            h: f32,
             text: &str,
             color: &gtk4::gdk::RGBA,
         ) {
             let pango_ctx = self.obj().create_pango_context();
             let layout = pango::Layout::new(&pango_ctx);
-            let desc = pango::FontDescription::from_string("Sans 12");
+            let desc = pango::FontDescription::from_string("Sans Bold 30");
+            layout.set_font_description(Some(&desc));
+            layout.set_text(text);
+            let (lw, lh) = layout.pixel_size();
+            let pad_x = 30.0f32;
+            let pad_y = 16.0f32;
+            let box_w = lw as f32 + pad_x * 2.0;
+            let box_h = lh as f32 + pad_y * 2.0;
+            let x = (w - box_w) / 2.0;
+            let y = (h - box_h) / 2.0;
+            let r = (box_h / 2.0).min(20.0);
+
+            let mut pb = gtk4::gsk::PathBuilder::new();
+            pb.move_to(x + r, y);
+            pb.line_to(x + box_w - r, y);
+            pb.quad_to(x + box_w, y, x + box_w, y + r);
+            pb.line_to(x + box_w, y + box_h - r);
+            pb.quad_to(x + box_w, y + box_h, x + box_w - r, y + box_h);
+            pb.line_to(x + r, y + box_h);
+            pb.quad_to(x, y + box_h, x, y + box_h - r);
+            pb.line_to(x, y + r);
+            pb.quad_to(x, y, x + r, y);
+            pb.close();
+            let path = pb.to_path();
+            let bg = gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 0.55);
+            snapshot.append_fill(&path, gtk4::gsk::FillRule::Winding, &bg);
+
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(x + pad_x, y + pad_y));
+            snapshot.append_layout(&layout, color);
+            snapshot.restore();
+        }
+
+        fn draw_hint(
+            &self,
+            snapshot: &gtk4::Snapshot,
+            w: f32,
+            h: f32,
+            text: &str,
+            color: &gtk4::gdk::RGBA,
+        ) {
+            let pango_ctx = self.obj().create_pango_context();
+            let layout = pango::Layout::new(&pango_ctx);
+            let desc = pango::FontDescription::from_string("Sans 14");
             layout.set_font_description(Some(&desc));
             layout.set_text(text);
             let (lw, _lh) = layout.pixel_size();
             let x = ((w - lw as f32) / 2.0).max(8.0);
             snapshot.save();
-            snapshot.translate(&graphene::Point::new(x, 32.0));
+            snapshot.translate(&graphene::Point::new(x, (h - 110.0).max(8.0)));
             snapshot.append_layout(&layout, color);
             snapshot.restore();
         }
