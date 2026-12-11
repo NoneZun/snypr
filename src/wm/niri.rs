@@ -13,17 +13,18 @@
 //! logical position (`Outputs`). [`resolve_rect`] does this; it returns `None` for the position
 //! when any piece is missing (e.g. the window isn't currently in its workspace's view).
 //!
-//! Window lists are additionally scoped to the *focused workspace*. `tile_pos_in_workspace_view`
-//! is relative to the window's own workspace view, so a window on another workspace resolves to
-//! coordinates that routinely coincide with (or overlap) the focused workspace's desktop —
-//! especially when both workspaces live on the same output, or when the second output starts at
-//! a different offset than the window's tile position. The selector paints a still frame of the
-//! focused workspace only, so such a window is never a valid click target: highlighting it would
-//! outline somebody else's pixels, and committing it would crop the live desktop at the wrong
-//! rectangle. [`focused_workspace_id`] decides which workspace is on screen; [`clients`] drops
-//! everything else.
+//! Window lists are additionally scoped to the *visible workspaces*: the one workspace each
+//! output is currently displaying, which Niri marks `is_active`. The frozen frame covers every
+//! output and shows, on each of them, that output's active workspace — so exactly those windows
+//! are valid click targets. `tile_pos_in_workspace_view` is relative to the window's own
+//! workspace view, so a window on a workspace nobody is displaying resolves to coordinates that
+//! routinely coincide with (or overlap) a visible desktop — especially when two workspaces live
+//! on the same output, or when the second output starts at a different offset than the window's
+//! tile position. Highlighting such a window would outline somebody else's pixels, and committing
+//! it would crop the live desktop at the wrong rectangle. [`visible_workspace_ids`] collects the
+//! workspaces on screen; [`clients`] drops everything else.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -115,12 +116,9 @@ struct WindowLayoutRaw {
 struct WorkspaceRaw {
     id: u64,
     output: Option<String>,
-    /// Set on the workspace the user is looking at (the focused output's active workspace).
-    /// Older/partial replies omit it, hence `serde(default)`.
-    #[serde(default)]
-    is_focused: bool,
-    /// Set on the workspace currently displayed by its output, on every output. Only used as a
-    /// fallback signal when nothing is marked `is_focused` (see [`focused_workspace_id`]).
+    /// Set on the workspace its output is currently displaying, on every output — so the set of
+    /// active workspaces is what a still frame covering all outputs shows. Older/partial replies
+    /// omit it, hence `serde(default)` (see [`visible_workspace_ids`]).
     #[serde(default)]
     is_active: bool,
 }
@@ -215,36 +213,23 @@ async fn request_outputs() -> Result<HashMap<String, OutputRaw>> {
     }
 }
 
-/// The id of the workspace currently on screen, from Niri's own focus bookkeeping.
+/// The ids of every workspace currently on screen: one per output, the one that output displays.
 ///
-/// Niri marks the focused output's active workspace `is_focused`; that is the primary signal and
-/// the only one that stays correct with several outputs (each output has its own *active*
-/// workspace, but only the focused output's one is where the user is working). Some replies mark
-/// every output's active workspace `is_focused` instead, so the reported focused output is used
-/// to break the tie. When nothing is marked focused — a transitional state, or a Niri build that
-/// doesn't report the flag — the focused output's `is_active` workspace is the same thing.
+/// Niri sets `is_active` on the workspace its output is displaying, on every output — not just
+/// the focused one. That is the right scope for Window mode, because the frozen frame is grabbed
+/// per output and each output's frame shows its own active workspace; anything else is off
+/// screen and has no pixels to highlight or crop.
 ///
-/// Returns `None` when none of those signals is available (no workspaces at all, no focused
-/// output, or an output Niri didn't name); callers then keep their previous, un-scoped behavior
-/// rather than emptying the window list.
-fn focused_workspace_id(workspaces: &[WorkspaceRaw], focused_output: Option<&str>) -> Option<u64> {
-    let on_focused_output = |w: &WorkspaceRaw| match (w.output.as_deref(), focused_output) {
-        (Some(output), Some(focused)) => output == focused,
-        _ => false,
-    };
-    if let Some(w) = workspaces
+/// Returns `None` when no workspace is marked active (empty reply, transitional state, or a Niri
+/// build that doesn't report the flag); callers then keep the list un-scoped rather than emptying
+/// it.
+fn visible_workspace_ids(workspaces: &[WorkspaceRaw]) -> Option<HashSet<u64>> {
+    let ids: HashSet<u64> = workspaces
         .iter()
-        .find(|w| w.is_focused && on_focused_output(w))
-    {
-        return Some(w.id);
-    }
-    if let Some(w) = workspaces.iter().find(|w| w.is_focused) {
-        return Some(w.id);
-    }
-    workspaces
-        .iter()
-        .find(|w| w.is_active && on_focused_output(w))
+        .filter(|w| w.is_active)
         .map(|w| w.id)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
 }
 
 /// Map each workspace id to its output name (workspaces with no output, e.g. because no
@@ -333,54 +318,57 @@ async fn active_window() -> Result<ActiveWindow> {
     })
 }
 
-/// List the Niri windows that may be picked in Window mode: those on the focused workspace.
+/// List the Niri windows that may be picked in Window mode: those on a workspace some output is
+/// currently displaying.
 ///
 /// Order is whatever Niri's `Windows` response returns (no documented z-order guarantee) — a
 /// best-effort limitation, same as Sway's.
 ///
-/// Scoping to the focused workspace is what keeps the selector honest, because its still frame
-/// only shows that workspace: another workspace's window has a tile position that resolves to
-/// plausible-looking coordinates on the focused desktop (see the module docs), and picking it
-/// would highlight and crop the wrong pixels. Windows Niri reports without a `workspace_id`
-/// (floating/overview/transitional states) are dropped for the same reason — they cannot be
-/// attributed to what is on screen. If the focused workspace can't be identified at all, the
-/// list is kept un-scoped instead of emptied, so a degraded IPC reply never silently disables
-/// Window mode; geometry-less windows are still marked `hidden` in that case.
+/// Scoping to the visible workspaces is what keeps the selector honest, because its still frame
+/// shows each output's active workspace and nothing else: another workspace's window has a tile
+/// position that resolves to plausible-looking coordinates on a visible desktop (see the module
+/// docs), and picking it would highlight and crop the wrong pixels. Windows Niri reports without
+/// a `workspace_id` (floating/overview/transitional states) are dropped for the same reason —
+/// they cannot be attributed to what is on screen. If the visible set can't be identified at all
+/// (empty or failing `Workspaces` reply, nothing marked active), the list is kept un-scoped
+/// instead of emptied, so a degraded IPC reply never silently disables Window mode;
+/// geometry-less windows are still marked `hidden` in that case.
 async fn clients() -> Result<Vec<WmWindow>> {
     let windows = request_windows().await?;
-    let workspaces = request_workspaces().await?;
-    let outputs = request_outputs().await?;
-    // Best-effort: the focused output only feeds the workspace fallback below, so a failing
-    // `FocusedOutput` must not take the whole window list down with it.
-    let focused_output = match request_focused_output_raw().await {
-        Ok(output) => output.map(|o| o.name),
+    // Best-effort: without the workspace list nothing can be scoped (nor placed on an output),
+    // but the window list itself is still worth returning. Callers treat unplaceable windows as
+    // `hidden`, so a failing `Workspaces` reply degrades to "nothing to click" rather than to an
+    // error that takes Window mode down entirely.
+    let workspaces = match request_workspaces().await {
+        Ok(workspaces) => workspaces,
         Err(err) => {
-            tracing::debug!(error = %err, "Niri: focused output unavailable while listing windows");
-            None
+            tracing::debug!(error = %err, "Niri: workspace list unavailable while listing windows");
+            Vec::new()
         }
     };
-    let focused_workspace = focused_workspace_id(&workspaces, focused_output.as_deref());
+    let outputs = request_outputs().await?;
+    let visible_workspaces = visible_workspace_ids(&workspaces);
     let ws_outputs = workspace_outputs(&workspaces);
 
     let mut kept = Vec::with_capacity(windows.len());
     let mut skipped_other_workspace = 0usize;
     let mut skipped_no_workspace = 0usize;
     for w in windows {
-        match (w.workspace_id, focused_workspace) {
-            // No workspace id: the window cannot be attributed to what is on screen right now.
-            (None, _) => {
-                skipped_no_workspace += 1;
-                continue;
-            }
-            // A known focused workspace and a window on a different one: not a candidate.
-            (Some(id), Some(focused)) if id != focused => {
-                skipped_other_workspace += 1;
-                continue;
-            }
-            // Same workspace, or no way to tell which workspace is on screen: keep it.
-            _ => {}
+        // No workspace id: the window cannot be attributed to what is on screen right now.
+        let Some(id) = w.workspace_id else {
+            skipped_no_workspace += 1;
+            continue;
+        };
+        // A known visible set and a window outside it (another workspace, or the same output's
+        // previous workspace during a switch): not a candidate.
+        if visible_workspaces
+            .as_ref()
+            .is_some_and(|visible| !visible.contains(&id))
+        {
+            skipped_other_workspace += 1;
+            continue;
         }
-        let output_name = w.workspace_id.and_then(|id| ws_outputs.get(&id)).cloned();
+        let output_name = ws_outputs.get(&id).cloned();
         let (at, size) = resolve_rect(&w.layout, output_name.as_deref(), &outputs);
         kept.push(WmWindow {
             id: w.id.to_string(),
@@ -389,7 +377,7 @@ async fn clients() -> Result<Vec<WmWindow>> {
             at,
             size,
             monitor: output_name.unwrap_or_default(),
-            workspace_id: w.workspace_id.map(|id| id as i64).unwrap_or(-1),
+            workspace_id: id as i64,
             mapped: true,
             // Unresolved geometry means we can't place this window; hide it from hit-testing
             // rather than reporting a window with an unknown location as clickable.
@@ -398,11 +386,11 @@ async fn clients() -> Result<Vec<WmWindow>> {
     }
     if skipped_other_workspace > 0 || skipped_no_workspace > 0 {
         tracing::debug!(
-            focused_workspace = ?focused_workspace,
+            visible_workspaces = ?visible_workspaces,
             skipped_other_workspace,
             skipped_no_workspace,
             kept = kept.len(),
-            "Niri: scoped the window list to the focused workspace"
+            "Niri: scoped the window list to the visible workspaces"
         );
     }
     Ok(kept)
@@ -541,6 +529,19 @@ mod tests {
         }
     }
 
+    /// Same as [`serve_once`], but answer with `{"Err": message}` (what Niri sends for a
+    /// request it refuses).
+    async fn serve_err(listener: &UnixListener, message: &str) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).await.unwrap();
+        let mut stream = reader.into_inner();
+        let body = json!({ "Err": message }).to_string();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        stream.write_all(b"\n").await.unwrap();
+    }
+
     fn sample_window() -> Value {
         json!({
             "id": 7,
@@ -555,7 +556,7 @@ mod tests {
     }
 
     fn sample_workspaces() -> Value {
-        json!([{ "id": 42, "output": "eDP-1", "is_focused": true, "is_active": true }])
+        json!([{ "id": 42, "output": "eDP-1", "is_active": true }])
     }
 
     fn sample_outputs() -> Value {
@@ -665,61 +666,47 @@ mod tests {
     }
 
     #[test]
-    fn focused_workspace_id_prefers_the_workspace_on_the_focused_output() {
+    fn visible_workspace_ids_collects_every_outputs_active_workspace() {
+        // Two outputs, each displaying its own active workspace: both are on screen in the
+        // frozen frame, so both stay candidates. Inactive workspaces (the ones scrolled away
+        // on either output) are not.
         let workspaces: Vec<WorkspaceRaw> = serde_json::from_value(json!([
-            { "id": 1, "output": "HDMI-A-2", "is_focused": false, "is_active": true },
-            { "id": 2, "output": "DP-1", "is_focused": true, "is_active": true },
-            { "id": 5, "output": "DP-1", "is_focused": false, "is_active": false },
-        ]))
-        .unwrap();
-        assert_eq!(focused_workspace_id(&workspaces, Some("DP-1")), Some(2));
-    }
-
-    #[test]
-    fn focused_workspace_id_uses_the_reported_output_when_several_are_marked_focused() {
-        // Some Niri versions flag every output's active workspace as focused; the reported
-        // focused output is what tells them apart.
-        let workspaces: Vec<WorkspaceRaw> = serde_json::from_value(json!([
-            { "id": 1, "output": "HDMI-A-2", "is_focused": true, "is_active": true },
-            { "id": 2, "output": "DP-1", "is_focused": true, "is_active": true },
-        ]))
-        .unwrap();
-        assert_eq!(focused_workspace_id(&workspaces, Some("DP-1")), Some(2));
-        // Without a focused output the first flagged workspace is still a better guess than
-        // no filtering at all.
-        assert!(focused_workspace_id(&workspaces, None).is_some());
-    }
-
-    #[test]
-    fn focused_workspace_id_falls_back_to_the_focused_outputs_active_workspace() {
-        // No `is_focused` anywhere (transitional state or a reply that omits the flag): the
-        // workspace each output currently shows is identified by `is_active`.
-        let workspaces: Vec<WorkspaceRaw> = serde_json::from_value(json!([
-            { "id": 7, "output": "DP-1", "is_active": true },
             { "id": 1, "output": "HDMI-A-2", "is_active": true },
+            { "id": 2, "output": "DP-1", "is_active": true },
+            { "id": 5, "output": "DP-1", "is_active": false },
+            { "id": 6, "output": "HDMI-A-2", "is_active": false },
         ]))
         .unwrap();
-        assert_eq!(focused_workspace_id(&workspaces, Some("HDMI-A-2")), Some(1));
+        let ids = visible_workspace_ids(&workspaces).unwrap();
+        assert_eq!(ids, HashSet::from([1, 2]));
     }
 
     #[test]
-    fn focused_workspace_id_ignores_workspaces_it_cannot_place() {
-        let empty: Vec<WorkspaceRaw> = Vec::new();
-        assert_eq!(focused_workspace_id(&empty, Some("DP-1")), None);
-        // No outputs connected: nothing is `is_active` on the focused output, and without
-        // a focus flag there is no workspace to scope to.
-        let detached: Vec<WorkspaceRaw> = serde_json::from_value(json!([
+    fn visible_workspace_ids_does_not_depend_on_a_focused_output() {
+        // The set comes from `is_active` alone: an active workspace whose output Niri didn't
+        // name still counts (it is what some frame shows), and no `FocusedOutput` is needed.
+        let workspaces: Vec<WorkspaceRaw> = serde_json::from_value(json!([
             { "id": 3, "output": null, "is_active": true },
         ]))
         .unwrap();
-        assert_eq!(focused_workspace_id(&detached, Some("DP-1")), None);
-        // A focus flag on a workspace whose output Niri didn't name is still the only signal
-        // available, so it is used rather than given up on.
-        let unnamed: Vec<WorkspaceRaw> = serde_json::from_value(json!([
-            { "id": 3, "output": null, "is_focused": true },
+        assert_eq!(
+            visible_workspace_ids(&workspaces).unwrap(),
+            HashSet::from([3])
+        );
+    }
+
+    #[test]
+    fn visible_workspace_ids_is_none_when_nothing_is_active() {
+        let empty: Vec<WorkspaceRaw> = Vec::new();
+        assert_eq!(visible_workspace_ids(&empty), None);
+        // A reply that omits `is_active` everywhere (transitional state, older Niri) yields no
+        // set either, so callers keep the list un-scoped instead of emptying it.
+        let inactive: Vec<WorkspaceRaw> = serde_json::from_value(json!([
+            { "id": 42, "output": "eDP-1" },
+            { "id": 43, "output": "eDP-1", "is_active": false },
         ]))
         .unwrap();
-        assert_eq!(focused_workspace_id(&unnamed, Some("DP-1")), Some(3));
+        assert_eq!(visible_workspace_ids(&inactive), None);
     }
 
     #[tokio::test]
@@ -787,7 +774,7 @@ mod tests {
             "id": 9,
             "title": "orphan",
             "app_id": "orphan",
-            // On the focused workspace, but scrolled out of its view: stays in the list (so
+            // On a visible workspace, but scrolled out of its view: stays in the list (so
             // callers can see it) and is hidden from hit-testing.
             "workspace_id": 42,
             "layout": {
@@ -800,7 +787,6 @@ mod tests {
             json!({ "Windows": windows }),
             json!({ "Workspaces": sample_workspaces() }),
             json!({ "Outputs": sample_outputs() }),
-            json!({ "FocusedOutput": { "name": "eDP-1" } }),
         ];
         let server = tokio::spawn(async move { serve_sequence(listener, responses).await });
 
@@ -826,7 +812,7 @@ mod tests {
         set_env(Some(&sock));
 
         // Same output, same *tile* position: without the workspace filter this window
-        // resolves to exactly the focused window's rect and would win the hit-test, so the
+        // resolves to exactly the visible window's rect and would win the hit-test, so the
         // selector would highlight — and later crop — a window that isn't even on screen.
         let other_workspace = json!({
             "id": 8,
@@ -851,14 +837,13 @@ mod tests {
             }
         });
         let workspaces = json!([
-            { "id": 42, "output": "eDP-1", "is_focused": true, "is_active": true },
-            { "id": 43, "output": "eDP-1", "is_focused": false, "is_active": false },
+            { "id": 42, "output": "eDP-1", "is_active": true },
+            { "id": 43, "output": "eDP-1", "is_active": false },
         ]);
         let responses = vec![
             json!({ "Windows": json!([sample_window(), other_workspace, workspace_less]) }),
             json!({ "Workspaces": workspaces }),
             json!({ "Outputs": sample_outputs() }),
-            json!({ "FocusedOutput": { "name": "eDP-1" } }),
         ];
         let server = tokio::spawn(async move { serve_sequence(listener, responses).await });
 
@@ -866,7 +851,7 @@ mod tests {
         assert_eq!(
             list.len(),
             1,
-            "only the focused workspace's window survives"
+            "only the visible workspace's window survives"
         );
         assert_eq!(list[0].id, "7");
         assert_eq!(list[0].at, Some((1930, 20)));
@@ -875,14 +860,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clients_stays_unscoped_when_the_focused_workspace_is_unknown() {
+    async fn clients_keeps_windows_on_another_outputs_active_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         set_env(Some(&sock));
 
-        // A reply that names neither a focused/active workspace nor a focused output: we
-        // cannot tell what is on screen, so keep every placeable window instead of silently
+        // The frozen frame covers all outputs, so what the second monitor is displaying is a
+        // valid click target too — even though focus sits on the first monitor.
+        let secondary = json!({
+            "id": 11,
+            "title": "browser",
+            "app_id": "firefox",
+            "workspace_id": 7,
+            "layout": {
+                "tile_size": [300.0, 200.0],
+                "tile_pos_in_workspace_view": [100.0, 200.0],
+            }
+        });
+        let workspaces = json!([
+            { "id": 42, "output": "eDP-1", "is_active": true },
+            { "id": 43, "output": "eDP-1", "is_active": false },
+            { "id": 7, "output": "HDMI-A-2", "is_active": true },
+        ]);
+        let outputs = json!({
+            "eDP-1": { "name": "eDP-1", "logical": { "x": 1920, "y": 0 } },
+            "HDMI-A-2": { "name": "HDMI-A-2", "logical": { "x": 0, "y": 0 } },
+        });
+        let responses = vec![
+            json!({ "Windows": json!([sample_window(), secondary]) }),
+            json!({ "Workspaces": workspaces }),
+            json!({ "Outputs": outputs }),
+        ];
+        let server = tokio::spawn(async move { serve_sequence(listener, responses).await });
+
+        let list = clients().await.unwrap();
+        assert_eq!(list.len(), 2, "both outputs' visible windows survive");
+        assert_eq!(list[0].id, "7");
+        assert_eq!(list[0].monitor, "eDP-1");
+        assert_eq!(list[0].at, Some((1930, 20)));
+        assert_eq!(list[1].id, "11");
+        assert_eq!(list[1].monitor, "HDMI-A-2");
+        assert_eq!(list[1].at, Some((100, 200)));
+        assert!(list.iter().all(|w| !w.hidden));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clients_follows_an_ongoing_workspace_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("niri.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        set_env(Some(&sock));
+
+        // Mid-switch reply: the workspace that just left is already `is_active: false`, the one
+        // arriving already `true`. Only the arriving one's windows are on screen.
+        let leaving = json!({
+            "id": 8,
+            "title": "leaving",
+            "app_id": "firefox",
+            "workspace_id": 42,
+            "layout": {
+                "tile_size": [800.0, 600.0],
+                "tile_pos_in_workspace_view": [10.0, 20.0],
+            }
+        });
+        let arriving = json!({
+            "id": 12,
+            "title": "arriving",
+            "app_id": "kitty",
+            "workspace_id": 44,
+            "layout": {
+                "tile_size": [400.0, 300.0],
+                "tile_pos_in_workspace_view": [0.0, 0.0],
+            }
+        });
+        let workspaces = json!([
+            { "id": 42, "output": "eDP-1", "is_active": false },
+            { "id": 44, "output": "eDP-1", "is_active": true },
+        ]);
+        let responses = vec![
+            json!({ "Windows": json!([leaving, arriving]) }),
+            json!({ "Workspaces": workspaces }),
+            json!({ "Outputs": sample_outputs() }),
+        ];
+        let server = tokio::spawn(async move { serve_sequence(listener, responses).await });
+
+        let list = clients().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "12");
+        assert_eq!(list[0].workspace_id, 44);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clients_stays_unscoped_when_no_workspace_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("niri.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        set_env(Some(&sock));
+
+        // A reply that marks nothing `is_active` (overview, a transitional state, older Niri):
+        // we cannot tell what is on screen, so keep every placeable window instead of silently
         // emptying Window mode.
         let other = json!({
             "id": 8,
@@ -896,13 +975,12 @@ mod tests {
         });
         let workspaces = json!([
             { "id": 42, "output": "eDP-1" },
-            { "id": 43, "output": "eDP-1" },
+            { "id": 43, "output": "eDP-1", "is_active": false },
         ]);
         let responses = vec![
             json!({ "Windows": json!([sample_window(), other]) }),
             json!({ "Workspaces": workspaces }),
             json!({ "Outputs": sample_outputs() }),
-            json!({ "FocusedOutput": null }),
         ];
         let server = tokio::spawn(async move { serve_sequence(listener, responses).await });
 
@@ -916,25 +994,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clients_survives_a_failing_focused_output_query() {
+    async fn clients_falls_back_to_an_unscoped_list_when_the_workspace_query_fails() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         set_env(Some(&sock));
 
-        let responses = vec![
-            json!({ "Windows": json!([sample_window()]) }),
-            json!({ "Workspaces": sample_workspaces() }),
-            json!({ "Outputs": sample_outputs() }),
-            json!({ "FocusedOutput": null }),
-        ];
-        let server = tokio::spawn(async move { serve_sequence(listener, responses).await });
+        // `Workspaces` refusing the request must not take Window mode down: the windows are
+        // still reported, but without a workspace→output mapping they can't be placed and are
+        // all `hidden`, so hit-testing degrades to "nothing" rather than to an error.
+        let server = tokio::spawn(async move {
+            serve_once(&listener, &json!({ "Windows": json!([sample_window()]) })).await;
+            serve_err(&listener, "workspaces unavailable").await;
+            serve_once(&listener, &json!({ "Outputs": sample_outputs() })).await;
+        });
 
         let list = clients().await.unwrap();
-        // `is_focused` on workspace 42 is enough on its own; the missing focused output only
-        // costs the fallback path.
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].at, Some((1930, 20)));
+        assert_eq!(list[0].id, "7");
+        assert_eq!(list[0].at, None);
+        assert_eq!(list[0].monitor, "");
+        assert!(list[0].hidden);
         server.await.unwrap();
     }
 
@@ -982,7 +1062,6 @@ mod tests {
             json!({ "Windows": windows }),
             json!({ "Workspaces": sample_workspaces() }),
             json!({ "Outputs": sample_outputs() }),
-            json!({ "FocusedOutput": { "name": "eDP-1" } }),
         ];
         let server = tokio::spawn(async move { serve_sequence(listener, responses).await });
 

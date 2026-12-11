@@ -540,8 +540,9 @@ fn logical_to_local(monitor_index: usize, rect: &Rect) -> Option<(f32, f32, f32,
 /// Try to snapshot the window manager's client list. On failure (no backend detected, socket
 /// missing, IPC error) we log a warning and return an empty list — Window mode then falls
 /// back to its legacy "capture focused window" behavior via `Selection::Window`. The list is
-/// whatever the backend considers selectable (on Niri: only the focused workspace's windows),
-/// so it may legitimately be shorter than the compositor's full window list.
+/// whatever the backend considers selectable (on Niri: only windows on a workspace some output
+/// is currently displaying), so it may legitimately be shorter than the compositor's full
+/// window list.
 async fn fetch_clients_or_warn() -> Vec<WmWindow> {
     let Some(backend) = wm::detect().await else {
         return Vec::new();

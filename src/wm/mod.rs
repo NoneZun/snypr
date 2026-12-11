@@ -118,12 +118,14 @@ pub trait WmBackend: Send + Sync {
 
     /// List the windows that may be picked in Window mode, best-effort ordered front-to-back.
     ///
-    /// The list is expected to reflect what is actually on screen: a backend that can tell
-    /// which workspace is focused should either omit windows from other workspaces or mark
-    /// them [`WmWindow::hidden`]. Window mode's highlight and its crop both come from this
-    /// list, so a stale foreign window would outline — and capture — the wrong pixels.
-    /// Windows whose geometry the backend cannot place are likewise reported as `hidden` (or
-    /// omitted); an empty list is fine and means "fall back to the focused window".
+    /// The list is expected to reflect what is actually on screen. The selector's still frame
+    /// covers every output, and each output shows one workspace, so "on screen" means the union
+    /// of the workspaces the outputs are currently displaying — a backend that can tell which
+    /// those are should omit windows from all other workspaces, or mark them
+    /// [`WmWindow::hidden`]. Window mode's highlight and its crop both come from this list, so a
+    /// stale foreign window would outline — and capture — the wrong pixels. Windows whose
+    /// geometry the backend cannot place are likewise reported as `hidden` (or omitted); an empty
+    /// list is fine and means "fall back to the focused window".
     async fn clients(&self) -> Result<Vec<WmWindow>>;
 
     /// Name of the focused output.
