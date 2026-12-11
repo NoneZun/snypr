@@ -1,5 +1,6 @@
 //! Screen capture abstraction.
 
+pub mod freeze;
 pub mod region;
 pub mod wlr;
 
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use thiserror::Error;
 
-pub use region::{Output, Rect, Selection};
+pub use region::{Output, OutputTransform, Rect, Selection};
 
 /// Byte order of [`CapturedImage::pixels`].
 ///

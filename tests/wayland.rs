@@ -21,6 +21,7 @@
 //! compositor, so a broken capture path cannot hide behind a silent skip.
 #![cfg(feature = "integration-wayland")]
 
+use snypr::capture::freeze::FrozenDesktop;
 use snypr::capture::region::{Rect, stitch};
 use snypr::capture::wlr::WlrCapturer;
 use snypr::capture::{Capturer, Output, Selection};
@@ -156,6 +157,42 @@ async fn every_output_can_be_captured_and_the_buffer_matches_its_geometry() {
     let scale = target.scale.max(1) as u32;
     assert_eq!(img.width, target.logical.w * scale);
     assert_eq!(img.height, target.logical.h * scale);
+}
+
+/// The selector's frozen background: one slice per output, upright and in the same logical
+/// layout the per-monitor surfaces use.
+#[tokio::test]
+async fn frozen_slices_are_upright_and_match_the_logical_layout() {
+    let (_cap, outputs) = require_capture!();
+    let frame = FrozenDesktop::capture().await.expect("freeze capture");
+    assert_eq!(frame.output_count(), outputs.len());
+    for out in &outputs {
+        let slice = frame
+            .slice_for(Some(&out.name), out.logical)
+            .unwrap_or_else(|| panic!("no frozen slice for output `{}`", out.name));
+        // After undoing the output transform the slice must be logical-size × scale: that is
+        // exactly the surface the selector paints it onto.
+        let scale = out.scale.max(1) as u32;
+        assert_eq!(slice.width, out.logical.w * scale, "{} width", out.name);
+        assert_eq!(slice.height, out.logical.h * scale, "{} height", out.name);
+        assert_eq!(slice.stride, slice.width * 4, "{} stride", out.name);
+        assert_eq!(slice.pixels.len(), (slice.stride * slice.height) as usize);
+        assert!(
+            slice
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 0xFF),
+            "{} freeze slice must be opaque",
+            out.name
+        );
+        assert!(
+            slice.pixels.iter().any(|b| *b != 0),
+            "{} freeze slice is empty",
+            out.name
+        );
+    }
 }
 
 #[tokio::test]

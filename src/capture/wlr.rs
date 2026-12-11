@@ -33,7 +33,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-use super::region::{Output, Rect, Selection};
+use super::region::{Output, OutputTransform, Rect, Selection};
 use super::{CaptureError, CapturedImage, Capturer, PixelFormat};
 
 /// Native wlr-screencopy capturer.
@@ -299,6 +299,7 @@ fn enumerate_outputs() -> Result<Vec<Output>> {
                 name: info.name.unwrap_or_else(|| "unknown".to_owned()),
                 logical: Rect { x, y, w, h },
                 scale: info.scale_factor,
+                transform: output_transform(info.transform),
             })
         })
         .collect())
@@ -433,6 +434,7 @@ fn descriptor_from_info(
     logical_position: Option<(i32, i32)>,
     logical_size: Option<(i32, i32)>,
     scale: i32,
+    transform: OutputTransform,
 ) -> Output {
     let (x, y) = logical_position.unwrap_or((0, 0));
     let (w, h) = logical_size.unwrap_or((0, 0));
@@ -445,6 +447,23 @@ fn descriptor_from_info(
             h: h as u32,
         },
         scale,
+        transform,
+    }
+}
+
+/// Map the protocol enum onto the toolkit-free [`OutputTransform`] mirror.
+fn output_transform(transform: wl_output::Transform) -> OutputTransform {
+    match transform {
+        wl_output::Transform::Normal => OutputTransform::Normal,
+        wl_output::Transform::_90 => OutputTransform::Rotate90,
+        wl_output::Transform::_180 => OutputTransform::Rotate180,
+        wl_output::Transform::_270 => OutputTransform::Rotate270,
+        wl_output::Transform::Flipped => OutputTransform::Flipped,
+        wl_output::Transform::Flipped90 => OutputTransform::Flipped90,
+        wl_output::Transform::Flipped180 => OutputTransform::Flipped180,
+        wl_output::Transform::Flipped270 => OutputTransform::Flipped270,
+        // `wl_output::Transform` is a non-exhaustive enum in the protocol crate.
+        _ => OutputTransform::Normal,
     }
 }
 
@@ -478,6 +497,7 @@ fn resolve_targets(
             info.logical_position,
             info.logical_size,
             info.scale_factor,
+            output_transform(info.transform),
         );
         if want_output(selection, &descriptor) {
             out.push((wl_output, descriptor));
@@ -673,6 +693,7 @@ mod tests {
             name: name.to_owned(),
             logical: Rect { x, y, w, h },
             scale: 1,
+            transform: OutputTransform::Normal,
         }
     }
 
@@ -699,7 +720,13 @@ mod tests {
 
     #[test]
     fn descriptor_from_info_maps_every_field() {
-        let d = descriptor_from_info(Some("DP-1"), Some((100, 200)), Some((1920, 1080)), 2);
+        let d = descriptor_from_info(
+            Some("DP-1"),
+            Some((100, 200)),
+            Some((1920, 1080)),
+            2,
+            OutputTransform::Rotate90,
+        );
         assert_eq!(
             d,
             Output {
@@ -711,13 +738,14 @@ mod tests {
                     h: 1080
                 },
                 scale: 2,
+                transform: OutputTransform::Rotate90,
             }
         );
     }
 
     #[test]
     fn descriptor_from_info_falls_back_for_an_unnamed_output() {
-        let d = descriptor_from_info(None, None, None, 1);
+        let d = descriptor_from_info(None, None, None, 1, OutputTransform::Normal);
         assert_eq!(d.name, UNNAMED_OUTPUT);
         // No geometry reported: a zero rect at the origin, which intersects nothing.
         assert_eq!(
@@ -733,7 +761,13 @@ mod tests {
 
     #[test]
     fn an_unnamed_output_is_still_addressable_by_the_fallback_name() {
-        let d = descriptor_from_info(None, Some((0, 0)), Some((800, 600)), 1);
+        let d = descriptor_from_info(
+            None,
+            Some((0, 0)),
+            Some((800, 600)),
+            1,
+            OutputTransform::Normal,
+        );
         assert!(want_output(&Selection::Output(UNNAMED_OUTPUT.into()), &d));
     }
 

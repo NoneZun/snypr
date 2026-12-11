@@ -1321,6 +1321,37 @@ async fn run_draw_save(
     // later than the selector's `present()`.
     glib::timeout_future(std::time::Duration::from_millis(16)).await;
 
+    // Freeze the desktop for the selector's background, now that our toolbar is unmapped and
+    // input has been parked: whatever is underneath (including the annotations drawn so far,
+    // which the eventual capture will also contain) becomes a still image for the whole
+    // selection phase. Runs on the draw runtime because the GLib main context has no tokio
+    // reactor for `spawn_blocking`-backed capture.
+    let frozen = match draw_save
+        .runtime
+        .spawn(crate::capture::freeze::FrozenDesktop::capture())
+        .await
+    {
+        Ok(Ok(frame)) if !frame.is_empty() => Some(frame),
+        Ok(Ok(_)) => {
+            tracing::warn!("draw-save: freeze returned no outputs; selector background stays live");
+            None
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                error = %err,
+                "draw-save: freeze capture failed; selector background stays live"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "draw-save: freeze task panicked; selector background stays live"
+            );
+            None
+        }
+    };
+
     // The draw overlay is itself an annotation surface, so the selector must not offer
     // its Shift→Annotate shortcut — going draw → pick zone → annotate again would be a
     // dead-end loop. Pass `allow_annotate = false` so Shift+click / Shift+Enter behave
@@ -1342,6 +1373,7 @@ async fn run_draw_save(
         draw_save.app_ctx.config.ui.selector.clone(),
         draw_save.app_ctx.config.capture.initial_mode.into(),
         seed_output,
+        frozen,
     )
     .await
     {

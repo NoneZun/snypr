@@ -75,6 +75,40 @@ impl Rect {
     }
 }
 
+/// Orientation the compositor applies when it scans an output's framebuffer out.
+///
+/// `zwlr_screencopy_frame_v1` hands back the output's framebuffer, i.e. the pixels *before*
+/// the `wl_output` transform is undone by whatever eventually displays them (grim, for one,
+/// untransforms by itself). A buffer captured from a rotated output therefore has to be
+/// rotated back before it can be painted on the compositor's logical canvas. Mirrors
+/// `wl_output::Transform`, kept as an in-tree enum so the toolkit-free capture code (and its
+/// tests) never has to touch the protocol crate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputTransform {
+    #[default]
+    Normal,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+}
+
+impl OutputTransform {
+    /// `true` for the four transforms that exchange the buffer's width and height.
+    pub fn swaps_axes(self) -> bool {
+        matches!(
+            self,
+            OutputTransform::Rotate90
+                | OutputTransform::Rotate270
+                | OutputTransform::Flipped90
+                | OutputTransform::Flipped270
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
     pub name: String,
@@ -82,6 +116,8 @@ pub struct Output {
     pub logical: Rect,
     /// HiDPI scale factor (usually 1 or 2).
     pub scale: i32,
+    /// `wl_output` transform currently applied to this output.
+    pub transform: OutputTransform,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -421,6 +457,7 @@ mod tests {
                 name: format!("FAKE{}", byte),
                 logical: rect,
                 scale: 1,
+                transform: OutputTransform::Normal,
             }),
         }
     }
@@ -552,6 +589,7 @@ mod tests {
                 h: 2,
             },
             scale: 2,
+            transform: OutputTransform::Normal,
         });
         let external = solid_image(
             Rect {
@@ -884,6 +922,7 @@ mod tests {
             name: "FAKE".into(),
             logical,
             scale: 1,
+            transform: OutputTransform::Normal,
         });
         let out = to_logical_size(&img);
         assert_eq!((out.width, out.height), (4, 4));

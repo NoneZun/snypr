@@ -34,6 +34,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 use crate::annotate::select;
 use crate::capture::Selection;
+use crate::capture::freeze::{FrozenDesktop, FrozenSlice};
 use crate::capture::region::Rect;
 use crate::context::Ctx;
 use crate::i18n::fl;
@@ -101,6 +102,11 @@ pub async fn pick_region(
     initial_output_mode: OutputMode,
 ) -> Result<SelectorOutcome> {
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<SelectorOutcome>>();
+    // Freeze the desktop *before* any selector surface maps, so the frame cannot contain our
+    // own chrome. This is what makes the whole selection phase a still image instead of the
+    // live desktop. Failure (no screencopy support, compositor hiccup) is non-fatal: the
+    // selector then keeps its historical transparent-background behaviour.
+    let frozen = grab_frozen_desktop().await;
     let clients = fetch_clients_or_warn().await;
     let focused_monitor = fetch_focused_monitor_or_log().await;
     let focused_window = fetch_active_window_or_log().await;
@@ -118,6 +124,7 @@ pub async fn pick_region(
             style,
             initial_mode,
             initial_output_mode,
+            frozen,
         )
     })
     .await
@@ -146,6 +153,11 @@ pub async fn pick_region(
 /// `zwlr_screencopy` without the selector's dim veil leaking into the captured frame.
 ///
 /// See [`pick_region`] for the semantics of `allow_annotate`.
+///
+/// `frozen` is the desktop frame painted behind the selector chrome; `None` keeps the old
+/// transparent (live-desktop) background. The caller captures it because this function runs on
+/// the GLib main context, which has no tokio reactor for the `spawn_blocking`-backed capture.
+#[allow(clippy::too_many_arguments)]
 pub async fn pick_region_in_app(
     app: &gtk4::Application,
     initial_cursor: bool,
@@ -154,6 +166,7 @@ pub async fn pick_region_in_app(
     style: crate::config::SelectorStyleConfig,
     initial_mode: ModeKind,
     initial_output_mode: OutputMode,
+    frozen: Option<FrozenDesktop>,
 ) -> Result<SelectorOutcome> {
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<SelectorOutcome>>();
     let tx: Sender = Arc::new(Mutex::new(Some(tx)));
@@ -181,6 +194,7 @@ pub async fn pick_region_in_app(
         style,
         initial_mode,
         initial_output_mode,
+        frozen,
         handle,
     ) {
         send_once(&tx, Err(err));
@@ -211,6 +225,66 @@ fn post_dismiss_grace() -> std::time::Duration {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(30),
     )
+}
+
+/// Capture the desktop once, for the selector's frozen background.
+///
+/// Failures are logged and swallowed: a compositor without `zwlr_screencopy_manager_v1` (or a
+/// transient capture error) must still get a usable selector, just with the historical live
+/// background. Same for an empty result — there is nothing to paint in that case.
+async fn grab_frozen_desktop() -> Option<FrozenDesktop> {
+    match FrozenDesktop::capture().await {
+        Ok(frame) if !frame.is_empty() => {
+            tracing::debug!(
+                outputs = frame.output_count(),
+                "freeze: captured selector background"
+            );
+            Some(frame)
+        }
+        Ok(_) => {
+            tracing::warn!(
+                "freeze: screencopy returned no outputs; selector background stays live"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "freeze: desktop capture failed; selector background stays live"
+            );
+            None
+        }
+    }
+}
+
+/// GDK memory format matching the capture's byte order.
+///
+/// Captures are premultiplied; [`crate::capture::freeze::orient`] forces alpha to `0xFF`, but
+/// the format still has to say "premultiplied" or GTK would treat the same bytes as straight
+/// alpha.
+fn memory_format(format: crate::capture::PixelFormat) -> gtk4::gdk::MemoryFormat {
+    match format {
+        crate::capture::PixelFormat::Bgra => gtk4::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        crate::capture::PixelFormat::Rgba => gtk4::gdk::MemoryFormat::R8g8b8a8Premultiplied,
+    }
+}
+
+/// Upload one monitor's frozen slice as an opaque `gdk::Texture`.
+///
+/// The texture keeps the capture's native (device) resolution and is painted onto the monitor's
+/// logical-size rect, so GTK's own scale factor restores a 1:1 pixel mapping on every monitor —
+/// downscaling to logical size here would blur HiDPI screens.
+fn frozen_texture(slice: &FrozenSlice) -> gtk4::gdk::Texture {
+    let format = memory_format(slice.format);
+    let bytes = glib::Bytes::from(&slice.pixels);
+    gtk4::gdk::MemoryTexture::new(
+        slice.width as i32,
+        slice.height as i32,
+        format,
+        &bytes,
+        slice.stride as usize,
+    )
+    .upcast()
 }
 
 /// Per-monitor descriptor needed by signal handlers.
@@ -490,6 +564,7 @@ fn run_gtk(
     style: crate::config::SelectorStyleConfig,
     initial_mode: ModeKind,
     initial_output_mode: OutputMode,
+    frozen: Option<FrozenDesktop>,
 ) -> Result<()> {
     let app = gtk4::Application::builder()
         .application_id(crate::ui::APP_ID)
@@ -505,6 +580,10 @@ fn run_gtk(
         let focused_monitor = Rc::new(RefCell::new(focused_monitor));
         let focused_window = Rc::new(RefCell::new(focused_window));
         let style = Rc::new(style);
+        // `connect_activate` is an `Fn`, and `FrozenDesktop` owns its pixel buffers, so it is
+        // moved in once and taken on activation. A second activation (which effectively never
+        // happens: `app.run_with_args` exits with the selector) simply runs unfrozen.
+        let frozen = Rc::new(RefCell::new(frozen));
         app.connect_activate(move |app| {
             crate::ui::install_icon_resources();
             // Standalone: pass `app.downgrade()` as the quit target so commit / cancel tear
@@ -528,6 +607,7 @@ fn run_gtk(
                 (*style).clone(),
                 initial_mode,
                 initial_output_mode,
+                frozen.borrow_mut().take(),
                 handle.clone(),
             ) {
                 send_once(&tx, Err(err));
@@ -556,6 +636,7 @@ fn build_overlays(
     style: crate::config::SelectorStyleConfig,
     initial_mode: ModeKind,
     initial_output_mode: OutputMode,
+    frozen: Option<FrozenDesktop>,
     handle: tokio::runtime::Handle,
 ) -> Result<()> {
     crate::ui::style::install();
@@ -650,7 +731,32 @@ fn build_overlays(
     let style = Rc::new(style);
     for (info, monitor) in monitor_infos {
         shared.monitors.borrow_mut().push(info.clone());
-        windows.push(spawn_monitor_overlay(app, &monitor, info, &shared, &style));
+        // One frozen slice per monitor, matched by connector name (or logical geometry) and
+        // uploaded natively: the slice keeps its device-pixel resolution and the widget paints
+        // it across the whole logical-size surface.
+        let geo = monitor.geometry();
+        let texture = frozen.as_ref().and_then(|frame| {
+            frame
+                .slice_for(
+                    info.connector.as_deref(),
+                    Rect {
+                        x: geo.x(),
+                        y: geo.y(),
+                        w: geo.width() as u32,
+                        h: geo.height() as u32,
+                    },
+                )
+                .map(|slice| frozen_texture(&slice))
+        });
+        if texture.is_none() && frozen.is_some() {
+            tracing::warn!(
+                monitor = ?info.connector,
+                "freeze: no captured output for this monitor; its background stays live"
+            );
+        }
+        windows.push(spawn_monitor_overlay(
+            app, &monitor, info, &shared, &style, texture,
+        ));
     }
 
     // Parent the single toolbar onto the focused monitor (or the first window) before the
@@ -714,6 +820,7 @@ fn spawn_monitor_overlay(
     info: MonitorInfo,
     shared: &SharedState,
     style: &Rc<crate::config::SelectorStyleConfig>,
+    frozen: Option<gtk4::gdk::Texture>,
 ) -> gtk4::ApplicationWindow {
     let geo = monitor.geometry();
     let mon_w = geo.width();
@@ -747,7 +854,12 @@ fn spawn_monitor_overlay(
     window.set_keyboard_mode(KeyboardMode::None);
     window.set_default_size(mon_w.max(1), mon_h.max(1));
 
-    let area = SelectorOverlay::new(shared.selection.clone(), info.index, (**style).clone());
+    let area = SelectorOverlay::new(
+        shared.selection.clone(),
+        info.index,
+        (**style).clone(),
+        frozen,
+    );
     area.set_hexpand(true);
     area.set_vexpand(true);
 
@@ -786,7 +898,10 @@ fn spawn_monitor_overlay(
         click.set_button(gtk4::gdk::BUTTON_PRIMARY);
         click.set_propagation_phase(gtk4::PropagationPhase::Capture);
         click.connect_released(move |_, n_press, _, _| {
-            eprintln!("[snypr-click] press={n_press} mode={:?}", toolbar.active_mode());
+            eprintln!(
+                "[snypr-click] press={n_press} mode={:?}",
+                toolbar.active_mode()
+            );
             if n_press != 1 {
                 return;
             }
@@ -1106,8 +1221,7 @@ fn install_drag(
                 .borrow()
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(u128::MAX);
-            let tapped =
-                dx.abs() < 4.0 && dy.abs() < 4.0 && s.settled.is_some() && held_ms < 300;
+            let tapped = dx.abs() < 4.0 && dy.abs() < 4.0 && s.settled.is_some() && held_ms < 300;
             if let Some((sx, sy)) = g.start_point() {
                 let (cx, cy) = (sx + dx, sy + dy);
                 match s.drag {
@@ -1706,12 +1820,14 @@ impl SelectorOverlay {
         selection: SelectionCell,
         monitor_index: usize,
         style: crate::config::SelectorStyleConfig,
+        frozen: Option<gtk4::gdk::Texture>,
     ) -> Self {
         let obj: Self = glib::Object::new();
         let imp = obj.imp();
         imp.selection.replace(Some(selection));
         imp.monitor_index.set(monitor_index);
         imp.style.replace(style);
+        imp.frozen.replace(frozen);
         obj
     }
 
@@ -1766,6 +1882,11 @@ mod imp {
         /// `canvas::imp.hover_cursor`). `None` means the default cursor. Used by the Region
         /// resize/move cursor feedback in [`super::install_hover_and_click`].
         pub hover_cursor: Cell<Option<&'static str>>,
+        /// This monitor's slice of the desktop captured when the selector opened. Painted
+        /// opaque as the widget's background so the selection phase runs over a still image
+        /// instead of the live desktop. `None` when capture was unavailable (the surface then
+        /// stays transparent, i.e. the old behaviour).
+        pub frozen: RefCell<Option<gtk4::gdk::Texture>>,
     }
 
     impl Default for SelectorOverlay {
@@ -1777,6 +1898,7 @@ mod imp {
                 countdown: Cell::new(None),
                 blanked: Cell::new(false),
                 hover_cursor: Cell::new(None),
+                frozen: RefCell::new(None),
             }
         }
     }
@@ -1808,6 +1930,14 @@ mod imp {
                 let transparent = gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 0.0);
                 snapshot.append_color(&transparent, &graphene::Rect::new(0.0, 0.0, w, h));
                 return;
+            }
+
+            // Frozen background first: everything below (dim veils, window highlight, region
+            // chrome, mode badge, countdown) composites on top of this one still frame. The
+            // texture is device-resolution and stretched to the surface's logical size, which
+            // is exactly the monitor's geometry, so a 2× monitor stays pixel-sharp.
+            if let Some(texture) = self.frozen.borrow().as_ref() {
+                snapshot.append_texture(texture, &graphene::Rect::new(0.0, 0.0, w, h));
             }
 
             let monitor_index = self.monitor_index.get();
@@ -1960,27 +2090,22 @@ mod imp {
                     match hole {
                         Some((rx, ry, rw, rh)) => {
                             let (rx, ry, rw, rh) = (rx as f32, ry as f32, rw as f32, rh as f32);
-                            snapshot.append_color(
-                                &dim_strong,
-                                &graphene::Rect::new(0.0, 0.0, w, ry),
-                            );
+                            snapshot
+                                .append_color(&dim_strong, &graphene::Rect::new(0.0, 0.0, w, ry));
                             snapshot.append_color(
                                 &dim_strong,
                                 &graphene::Rect::new(0.0, ry + rh, w, (h - (ry + rh)).max(0.0)),
                             );
-                            snapshot.append_color(
-                                &dim_strong,
-                                &graphene::Rect::new(0.0, ry, rx, rh),
-                            );
+                            snapshot
+                                .append_color(&dim_strong, &graphene::Rect::new(0.0, ry, rx, rh));
                             snapshot.append_color(
                                 &dim_strong,
                                 &graphene::Rect::new(rx + rw, ry, (w - (rx + rw)).max(0.0), rh),
                             );
                         }
-                        None => snapshot.append_color(
-                            &dim_strong,
-                            &graphene::Rect::new(0.0, 0.0, w, h),
-                        ),
+                        None => {
+                            snapshot.append_color(&dim_strong, &graphene::Rect::new(0.0, 0.0, w, h))
+                        }
                     }
 
                     // Outline the hovered window (thin) and the selected window (thick), each
@@ -2150,6 +2275,77 @@ mod tests {
             w: 100,
             h: 80,
         }
+    }
+
+    fn slice() -> FrozenSlice {
+        FrozenSlice {
+            width: 4,
+            height: 2,
+            stride: 16,
+            pixels: std::sync::Arc::from(vec![0x80u8; 32].into_boxed_slice()),
+            format: crate::capture::PixelFormat::Bgra,
+        }
+    }
+
+    #[test]
+    fn frozen_texture_is_painted_across_the_whole_surface_rect() {
+        require_gtk!();
+        use std::sync::Arc;
+        // 2x1 BGRA premultiplied: left red, right blue.
+        let mut px = vec![0u8; 8];
+        px[0..4].copy_from_slice(&[0, 0, 0xFF, 0xFF]);
+        px[4..8].copy_from_slice(&[0xFF, 0, 0, 0xFF]);
+        let texture = frozen_texture(&FrozenSlice {
+            width: 2,
+            height: 1,
+            stride: 8,
+            pixels: Arc::from(px.into_boxed_slice()),
+            format: crate::capture::PixelFormat::Bgra,
+        });
+        let snapshot = gtk4::Snapshot::new();
+        snapshot.append_texture(&texture, &graphene::Rect::new(0.0, 0.0, 4.0, 4.0));
+        let node = snapshot.to_node().expect("a render node");
+        let mut surface =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, 4, 4).expect("surface");
+        let cr = cairo::Context::new(&surface).expect("cairo");
+        node.draw(&cr);
+        drop(cr);
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("pixels");
+        let at = |x: usize, y: usize| {
+            let i = y * stride + x * 4;
+            (data[i + 2], data[i + 1], data[i])
+        };
+        let left = at(0, 0);
+        let right = at(3, 3);
+        assert!(left.0 > 200 && left.1 < 40 && left.2 < 40, "left={left:?}");
+        assert!(
+            right.2 > 200 && right.0 < 40 && right.1 < 40,
+            "right={right:?}"
+        );
+    }
+
+    #[test]
+    fn memory_format_follows_the_captured_byte_order() {
+        assert_eq!(
+            memory_format(crate::capture::PixelFormat::Bgra),
+            gtk4::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            "captured pixels are premultiplied BGRA; a straight-alpha format would be wrong"
+        );
+        assert_eq!(
+            memory_format(crate::capture::PixelFormat::Rgba),
+            gtk4::gdk::MemoryFormat::R8g8b8a8Premultiplied
+        );
+    }
+
+    #[test]
+    fn frozen_slice_layout_matches_the_surface_rect_it_is_painted_into() {
+        // The widget paints the slice at (0, 0, w, h) of the monitor's logical surface, so the
+        // texture has to be a whole number of device pixels per logical pixel.
+        let slice = slice();
+        assert_eq!(slice.stride, slice.width * 4);
+        assert_eq!(slice.pixels.len(), (slice.stride * slice.height) as usize);
     }
 
     #[test]

@@ -109,6 +109,7 @@ mod tests {
                     h: 2,
                 },
                 scale: 1,
+                transform: crate::capture::OutputTransform::Normal,
             }),
         }
     }

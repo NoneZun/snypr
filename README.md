@@ -229,7 +229,9 @@ toolbar on the focused monitor with four modes — **Full**, **Screen**, **Windo
 **Region** — plus a cursor toggle, a delay spinner, an output-destination switcher, and a
 **Capture** button. The toolbar follows keyboard
 focus: it moves to whichever monitor you focus, while every monitor keeps its dimming
-overlay. Hold `Shift` while clicking Capture (the button's icon swaps live) to *also* open
+overlay. The desktop is captured once when the selector opens, so the entire selection
+phase (mode switches, window highlighting, region dragging) runs over that frozen frame
+instead of the live desktop. Hold `Shift` while clicking Capture (the button's icon swaps live) to *also* open
 the in-place editor on the captured image; while Shift is held the destination switcher
 greys out, because the editor that opens carries its own. Whatever destination you picked
 in the selector seeds that editor's switcher. Keyboard shortcuts: `1/2/3/4` switch modes, drag

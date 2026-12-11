@@ -670,7 +670,11 @@ impl Toolbar {
                     let btns = &*wheel_modes;
                     let idx = btns.iter().position(|b| b.is_active()).unwrap_or(0);
                     let n = btns.len();
-                    let next = if dy > 0.0 { (idx + 1) % n } else { (idx + n - 1) % n };
+                    let next = if dy > 0.0 {
+                        (idx + 1) % n
+                    } else {
+                        (idx + n - 1) % n
+                    };
                     btns[next].set_active(true);
                     glib::Propagation::Stop
                 });
@@ -1587,7 +1591,11 @@ impl Toolbar {
             }
             let idx = btns.iter().position(|b| b.is_active()).unwrap_or(0);
             let n = btns.len();
-            let next = if dy > 0.0 { (idx + 1) % n } else { (idx + n - 1) % n };
+            let next = if dy > 0.0 {
+                (idx + 1) % n
+            } else {
+                (idx + n - 1) % n
+            };
             btns[next].set_active(true);
             glib::Propagation::Stop
         });
