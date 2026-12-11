@@ -15,11 +15,14 @@
 //! This module is toolkit-free on purpose: it may be used by the `--no-default-features`
 //! build, which has no GTK. Turning the returned pixels into a `gdk::Texture` is the UI's job.
 //!
-//! The whole capture is bounded by [`FREEZE_CAPTURE_TIMEOUT`]: a hung screencopy frame or an
-//! output that never answers must not delay the selector (the user pressed a shortcut and
-//! expects chrome within a frame or two). Timing out simply means "no frozen frame", i.e. the
-//! historical live-desktop background. Individual outputs are also best-effort: one broken
-//! monitor is left unfrozen, it does not take every other monitor down with it.
+//! How long the selector *waits* is bounded by [`FREEZE_CAPTURE_TIMEOUT`]: a hung screencopy
+//! frame or an output that never answers must not delay the selector (the user pressed a
+//! shortcut and expects chrome within a frame or two). Timing out simply means "no frozen
+//! frame", i.e. the historical live-desktop background. The bound covers grab *and*
+//! orientation, but it only stops the waiting: work already handed to a blocking thread keeps
+//! running in the background, bounded by `wlr::FREEZE_FRAME_TIMEOUT`. Individual
+//! outputs are also best-effort: one broken monitor is left unfrozen, it does not take every
+//! other monitor down with it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,9 +33,11 @@ use super::region::{Output, OutputTransform, Rect};
 use super::wlr::WlrCapturer;
 use super::{CapturedImage, PixelFormat, Selection};
 
-/// Upper bound on grab + orient. `zwlr_screencopy` normally answers in well under 100 ms; this
-/// is generous enough for a slow multi-monitor round trip while staying below the ~300 ms
-/// latency budget for the selector to appear. `SNYPR_FREEZE_TIMEOUT_MS` overrides it.
+/// Upper bound on how long the selector waits for grab + orient. `zwlr_screencopy` normally
+/// answers in well under 100 ms; this is generous enough for a slow multi-monitor round trip
+/// while staying below the ~300 ms latency budget for the selector to appear. Orientation is
+/// awaited inside the same budget, so the total delay really is bounded.
+/// `SNYPR_FREEZE_TIMEOUT_MS` overrides it.
 pub const FREEZE_CAPTURE_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// `false` when `SNYPR_FREEZE=0` (or `false`/`no`/`off`) asks for the historical live-desktop
@@ -98,7 +103,7 @@ impl FrozenDesktop {
     pub async fn capture() -> Result<Self> {
         let started = Instant::now();
         let timeout = freeze_timeout();
-        let images = match tokio::time::timeout(timeout, Self::grab()).await {
+        let slices = match tokio::time::timeout(timeout, Self::grab_and_orient()).await {
             Ok(result) => result?,
             Err(_) => {
                 tracing::warn!(
@@ -113,18 +118,6 @@ impl FrozenDesktop {
             }
         };
 
-        // Orientation rewrites every pixel; keep it off the GTK main thread. Consuming the
-        // capture means each raw image is freed as soon as its slice exists, so the transient
-        // peak is roughly one full frame rather than raw + slices side by side.
-        let slices = tokio::task::spawn_blocking(move || {
-            images
-                .into_iter()
-                .filter_map(|img| orient(&img))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|err| anyhow!("freeze orientation task panicked: {err}"))?;
-
         if slices.is_empty() {
             bail!("freeze: no output produced a usable still frame");
         }
@@ -136,9 +129,29 @@ impl FrozenDesktop {
         Ok(Self { slices })
     }
 
+    /// Grab every output, then orient the batch off-thread, both inside the caller's timeout.
+    ///
+    /// Orientation rewrites every pixel, so it stays off the GTK main thread. Consuming the
+    /// capture frees each raw image as soon as its slice exists, but the finished slices
+    /// accumulate: the transient peak is the raw frames still queued *plus* every slice built
+    /// so far — two full frames for a single monitor, N+1 for N monitors.
+    async fn grab_and_orient() -> Result<Vec<FrozenSlice>> {
+        let images = Self::grab().await?;
+        tokio::task::spawn_blocking(move || {
+            images
+                .into_iter()
+                .filter_map(|img| orient(&img))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|err| anyhow!("freeze orientation task panicked: {err}"))
+    }
+
     async fn grab() -> Result<Vec<CapturedImage>> {
         let capturer = WlrCapturer::new()?;
         // Best-effort per output: a failing monitor is skipped, never fatal for the batch.
+        // The frame waits use the shorter freeze-specific screencopy timeout so a capture
+        // abandoned by the outer timeout above cannot pin the SHM pool for 2 × 5 s.
         capturer.capture_best_effort(Selection::Full, false).await
     }
 
@@ -220,22 +233,28 @@ pub fn orient(img: &CapturedImage) -> Option<FrozenSlice> {
         .map_or(OutputTransform::Normal, |o| o.transform);
 
     // Self-check: some compositors hand back an already-upright buffer (they burnt the
-    // transform in), and fractional scaling makes `logical × ceil(scale)` only approximate.
-    // Compare both candidates against the size the output *should* have and keep whichever is
-    // closer. For an integral scale this is exact; for a fractional one it still picks the
-    // right orientation, and an ambiguous tie keeps the announced transform.
+    // transform into the framebuffer) and still announce the transform. Only *override* the
+    // announcement when the unrotated buffer is an exact match for the size the output should
+    // have and rotating it would not be. A "pick the smaller error" comparison is wrong here:
+    // with stale or asymmetric logical geometry both candidates carry a non-zero error, and
+    // the smaller one can easily be the unrotated reading of a genuinely rotated buffer.
+    // Fractional scaling makes `logical × ceil(scale)` approximate too, so an inexact fit
+    // simply leaves the announced transform in place. An exact tie (e.g. a square buffer)
+    // also keeps the announcement — there is no evidence either way.
     if let Some(expected) = expected_pixels(img.source.as_ref()) {
         let rotated = if transform.swaps_axes() {
             (height, width)
         } else {
             (width, height)
         };
-        if dimension_error((width, height), expected) < dimension_error(rotated, expected) {
+        if dimension_error((width, height), expected) == 0
+            && dimension_error(rotated, expected) != 0
+        {
             tracing::debug!(
                 buffer = ?(width, height),
                 expected = ?expected,
                 transform = ?transform,
-                "freeze: buffer orientation disagrees with the announced transform; leaving it unrotated"
+                "freeze: buffer is already upright; ignoring the announced transform"
             );
             transform = OutputTransform::Normal;
         }
@@ -521,6 +540,54 @@ mod tests {
     }
 
     #[test]
+    fn orient_keeps_the_transform_when_only_an_inexact_fit_would_drop_it() {
+        // Stale/asymmetric logical geometry: the output claims 4×2 while its buffer really is
+        // a rotated 4×3. Neither candidate matches exactly — unrotated (4×3) is off by 1,
+        // rotated (3×4) by 3 — so the old "pick the smaller error" rule would leave a
+        // genuinely rotated screen sideways. Only an exact unrotated fit may override the
+        // announced transform.
+        let mut img = CapturedImage {
+            width: 4,
+            height: 3,
+            stride: 16,
+            pixels: Arc::from(Vec::new().into_boxed_slice()),
+            format: PixelFormat::Bgra,
+            source: Some(Output {
+                name: "DP-1".into(),
+                logical: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 4,
+                    h: 2,
+                },
+                scale: 1,
+                transform: OutputTransform::Rotate90,
+            }),
+        };
+        let mut pixels = Vec::new();
+        for value in 1u8..=12 {
+            pixels.extend_from_slice(&[value, value, value, 0x00]);
+        }
+        img.pixels = Arc::from(pixels.into_boxed_slice());
+
+        let slice = orient(&img).expect("valid buffer");
+        assert_eq!(
+            (slice.width, slice.height),
+            (3, 4),
+            "an inexact geometry fit must not count as evidence that the buffer is upright"
+        );
+        assert_eq!(
+            grid(&slice),
+            vec![
+                vec![9, 5, 1],
+                vec![10, 6, 2],
+                vec![11, 7, 3],
+                vec![12, 8, 4],
+            ]
+        );
+    }
+
+    #[test]
     fn slice_for_disambiguates_duplicate_unnamed_outputs_by_geometry() {
         // Both plates were never named, so both carry the `"unknown"` placeholder.
         let unnamed = |x: i32| {
@@ -657,12 +724,61 @@ mod tests {
         assert!(!desktop().is_empty());
     }
 
+    /// Serialises the tests below that read or write `SNYPR_FREEZE`: `cargo test` runs tests
+    /// as threads in one process (nextest gives each its own), so the lock plus the restoring
+    /// guard keep them from seeing each other's value.
+    static FREEZE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Sets `SNYPR_FREEZE` for the guard's lifetime and restores the previous value on drop,
+    /// holding [`FREEZE_ENV_LOCK`] from construction until after the restore.
+    struct FreezeEnv {
+        previous: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl FreezeEnv {
+        fn set(value: Option<&str>) -> Self {
+            let lock = FREEZE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let previous = std::env::var_os("SNYPR_FREEZE");
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var("SNYPR_FREEZE", v),
+                    None => std::env::remove_var("SNYPR_FREEZE"),
+                }
+            }
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for FreezeEnv {
+        fn drop(&mut self) {
+            // `Drop::drop` runs before the fields, so `_lock` is still held here.
+            unsafe {
+                match &self.previous {
+                    Some(v) => std::env::set_var("SNYPR_FREEZE", v),
+                    None => std::env::remove_var("SNYPR_FREEZE"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn freeze_is_enabled_by_default() {
-        // The env var is process-global; nothing else in this binary sets it, so this is a
-        // stable read of the default. The disabled spelling is covered by the matcher's own
-        // tests below rather than by mutating the environment here.
+        // Clear the variable first: the environment is shared, so a `SNYPR_FREEZE=0`
+        // exported by whoever runs the suite must not turn this test red.
+        let _env = FreezeEnv::set(None);
         assert!(freeze_enabled());
+    }
+
+    #[test]
+    fn freeze_is_disabled_by_an_exported_switch() {
+        let _env = FreezeEnv::set(Some("0"));
+        assert!(!freeze_enabled(), "SNYPR_FREEZE=0 must disable the freeze");
     }
 
     #[rstest]

@@ -60,9 +60,11 @@ impl Capturer for WlrCapturer {
 
     async fn capture(&self, selection: Selection, cursor: bool) -> Result<Vec<CapturedImage>> {
         let sel = selection.clone();
-        tokio::task::spawn_blocking(move || capture_blocking(sel, cursor, false))
-            .await
-            .map_err(|e| anyhow!("capture task panicked: {e}"))?
+        tokio::task::spawn_blocking(move || {
+            capture_blocking(sel, cursor, false, SCREENCOPY_FRAME_TIMEOUT)
+        })
+        .await
+        .map_err(|e| anyhow!("capture task panicked: {e}"))?
     }
 }
 
@@ -80,9 +82,11 @@ impl WlrCapturer {
         cursor: bool,
     ) -> Result<Vec<CapturedImage>> {
         let sel = selection.clone();
-        tokio::task::spawn_blocking(move || capture_blocking(sel, cursor, true))
-            .await
-            .map_err(|e| anyhow!("capture task panicked: {e}"))?
+        tokio::task::spawn_blocking(move || {
+            capture_blocking(sel, cursor, true, FREEZE_FRAME_TIMEOUT)
+        })
+        .await
+        .map_err(|e| anyhow!("capture task panicked: {e}"))?
     }
 }
 
@@ -111,6 +115,15 @@ impl WlrCapturer {
 /// this module) would block the calling `spawn_blocking` thread forever, which is
 /// exactly the "stuck capturing" failure mode this constant exists to prevent.
 const SCREENCOPY_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Shorter per-frame bound used by [`WlrCapturer::capture_best_effort`], i.e. the selector's
+/// freeze frame. The freeze path already gives up after ~300 ms (see
+/// [`super::freeze::FREEZE_CAPTURE_TIMEOUT`]), but the blocking thread it abandoned has no way
+/// to be cancelled: it would keep waiting out [`SCREENCOPY_FRAME_TIMEOUT`] twice (negotiation
+/// plus copy) while still holding the SHM pool and every captured frame. 1 s per wait caps
+/// that background tail at ~2 s without touching the regular screenshot path, where a real
+/// slow round trip must still be allowed the full 5 s.
+const FREEZE_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How much of the wait is left before `deadline`, or `None` once it's passed (or
 /// exactly reached — a zero-length poll isn't a useful "still have time" signal).
@@ -329,6 +342,7 @@ fn capture_blocking(
     selection: Selection,
     cursor: bool,
     best_effort: bool,
+    frame_timeout: Duration,
 ) -> Result<Vec<CapturedImage>> {
     let conn = Connection::connect_to_env().context("connecting to wayland display")?;
     let (globals, mut queue) = registry_queue_init::<AppData>(&conn)?;
@@ -366,8 +380,9 @@ fn capture_blocking(
         data.frames.push(FrameSlot::new(frame, wl_output.clone()));
     }
 
-    // Drive until we have Buffer events for every frame.
-    wait_until(&mut queue, &mut data, SCREENCOPY_FRAME_TIMEOUT, |d| {
+    // Drive until we have Buffer events for every frame. `frame_timeout` is the freeze
+    // path's shorter bound; the regular capture passes `SCREENCOPY_FRAME_TIMEOUT`.
+    wait_until(&mut queue, &mut data, frame_timeout, |d| {
         !d.frames.iter().any(|f| f.format.is_none() && !f.failed)
     })?;
     if let Some(f) = data.frames.iter().find(|f| f.failed) {
@@ -424,7 +439,7 @@ fn capture_blocking(
         slot.buffer = Some(buffer);
     }
 
-    wait_until(&mut queue, &mut data, SCREENCOPY_FRAME_TIMEOUT, |d| {
+    wait_until(&mut queue, &mut data, frame_timeout, |d| {
         !d.frames.iter().any(|f| !f.done && !f.failed)
     })?;
 

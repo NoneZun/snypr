@@ -171,35 +171,38 @@ async fn frozen_slices_are_upright_and_match_the_logical_layout() {
             .slice_for(Some(&out.name), out.logical)
             .unwrap_or_else(|| panic!("no frozen slice for output `{}`", out.name));
         // After undoing the output transform the slice is in the same orientation as the
-        // logical output. With integral scaling its size is exactly logical × scale; with
-        // fractional scaling the framebuffer is rounded to `logical × s` for a true scale `s`
-        // that can sit between `ceil(scale) - 1` and `ceil(scale)` (e.g. 1.5), so the exact
-        // integer product is only an upper bound. Assert the exact size in the integral case
-        // and fall back to bounds + aspect-ratio consistency otherwise.
+        // logical output. `wl_output`'s scale is *not* a safe upper bound: with
+        // `fractional-scale-v1` (niri, KWin) it keeps reporting 1 while the framebuffer is
+        // `logical × 1.5`, or reports 2 while the framebuffer is `logical × 1.75`. So assert
+        // the exact product only when the buffer happens to match it (integral scaling), and
+        // otherwise require a buffer between `logical` and `logical × 2` — the largest
+        // wl_output scale — with an aspect ratio consistent with the logical rect.
         let scale = out.scale.max(1) as u32;
         let expected_w = out.logical.w.saturating_mul(scale);
         let expected_h = out.logical.h.saturating_mul(scale);
         if slice.width == expected_w && slice.height == expected_h {
             // Integral scaling: exact match is required.
         } else {
+            let max_w = out.logical.w.saturating_mul(2);
+            let max_h = out.logical.h.saturating_mul(2);
             eprintln!(
-                "{}: fractional scaling (captured {}×{}, logical {}×{} at scale {scale}); \
-                 skipping the exact size assertion",
+                "{}: fractional scaling (captured {}×{}, logical {}×{} at reported scale \
+                 {scale}); skipping the exact size assertion",
                 out.name, slice.width, slice.height, out.logical.w, out.logical.h,
             );
             assert!(
                 slice.width >= out.logical.w
                     && slice.height >= out.logical.h
-                    && slice.width <= expected_w
-                    && slice.height <= expected_h,
+                    && slice.width <= max_w
+                    && slice.height <= max_h,
                 "{}: slice {}×{} outside [{}×{}, {}×{}]",
                 out.name,
                 slice.width,
                 slice.height,
                 out.logical.w,
                 out.logical.h,
-                expected_w,
-                expected_h,
+                max_w,
+                max_h,
             );
             if out.logical.h > 0 && out.logical.w > 0 {
                 let slice_aspect = f64::from(slice.width) / f64::from(slice.height);

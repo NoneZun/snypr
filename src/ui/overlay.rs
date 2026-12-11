@@ -1322,6 +1322,11 @@ async fn wait_for_frame_without_toolbar(toolbar: &gtk4::Widget) {
             let _ = tx.send(());
         }
     });
+    // The draw overlay survives the selector cycle, so its frame clock (and this handler)
+    // would otherwise accumulate one closure per Save. A guard disconnects it on every exit
+    // path, including the future being dropped mid-`select!` (selector cancelled while we
+    // wait), which a plain `clock.disconnect()` after the await would miss.
+    let mut guard = AfterPaintGuard::new(&clock, handler);
     window.queue_draw();
 
     tokio::select! {
@@ -1333,9 +1338,41 @@ async fn wait_for_frame_without_toolbar(toolbar: &gtk4::Widget) {
             );
         }
     }
-    // The draw overlay survives the selector cycle, so its frame clock (and this handler)
-    // would otherwise accumulate one closure per Save.
-    clock.disconnect(handler);
+    guard.disconnect();
+}
+
+/// Owns the `after-paint` handler [`wait_for_frame_without_toolbar`] installs and disconnects
+/// it exactly once, however the wait ends.
+///
+/// `Drop` is the backstop for cancellation: when the enclosing future is dropped (e.g. the
+/// selector goes away while the frame clock is still quiet), the explicit disconnect at the
+/// end of the function never runs, but the guard still does. `Option::take` keeps a normal
+/// return and the subsequent drop from disconnecting the same id twice.
+struct AfterPaintGuard {
+    clock: gdk4::FrameClock,
+    handler: Option<glib::SignalHandlerId>,
+}
+
+impl AfterPaintGuard {
+    fn new(clock: &gdk4::FrameClock, handler: glib::SignalHandlerId) -> Self {
+        Self {
+            clock: clock.clone(),
+            handler: Some(handler),
+        }
+    }
+
+    /// Disconnect now; the later drop finds nothing left to do.
+    fn disconnect(&mut self) {
+        if let Some(handler) = self.handler.take() {
+            self.clock.disconnect(handler);
+        }
+    }
+}
+
+impl Drop for AfterPaintGuard {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
 }
 
 /// Runs on the GLib main context (`spawn_local`). Long-running async work (the actual
