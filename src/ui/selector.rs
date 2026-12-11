@@ -539,7 +539,9 @@ fn logical_to_local(monitor_index: usize, rect: &Rect) -> Option<(f32, f32, f32,
 
 /// Try to snapshot the window manager's client list. On failure (no backend detected, socket
 /// missing, IPC error) we log a warning and return an empty list — Window mode then falls
-/// back to its legacy "capture focused window" behavior via `Selection::Window`.
+/// back to its legacy "capture focused window" behavior via `Selection::Window`. The list is
+/// whatever the backend considers selectable (on Niri: only the focused workspace's windows),
+/// so it may legitimately be shorter than the compositor's full window list.
 async fn fetch_clients_or_warn() -> Vec<WmWindow> {
     let Some(backend) = wm::detect().await else {
         return Vec::new();
@@ -1094,8 +1096,11 @@ struct SharedState {
     /// opening another annotation editor.
     allow_annotate: bool,
     /// Snapshot of the window manager's client list at selector start, used by Window mode
-    /// for cursor-based hit-testing. Empty when the query failed or no backend was detected —
-    /// in that case Window mode falls back to the legacy "capture focused window" behavior.
+    /// for cursor-based hit-testing. Backends scope this to the workspace that is actually on
+    /// screen (see [`WmBackend::clients`]), which is the same workspace the frozen background
+    /// shows, so a highlight can never land on a window from another workspace. Empty when the
+    /// query failed or no backend was detected — in that case Window mode falls back to the
+    /// legacy "capture focused window" behavior.
     clients: ClientList,
     /// Set by [`dismiss_overlays`] before it destroys any window. See [`TornDown`].
     torn_down: TornDown,

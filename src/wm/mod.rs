@@ -73,6 +73,8 @@ pub struct WmWindow {
     pub at: Option<(i32, i32)>,
     pub size: Option<(u32, u32)>,
     pub monitor: String,
+    /// The compositor's workspace id the window lives on, or `-1` when the backend has no
+    /// workspace concept (`foreign_toplevel`) or could not attribute the window to one.
     pub workspace_id: i64,
     pub mapped: bool,
     pub hidden: bool,
@@ -114,7 +116,14 @@ pub trait WmBackend: Send + Sync {
     /// Fetch the currently active (focused) window.
     async fn active_window(&self) -> Result<ActiveWindow>;
 
-    /// List every window known to the compositor, best-effort ordered front-to-back.
+    /// List the windows that may be picked in Window mode, best-effort ordered front-to-back.
+    ///
+    /// The list is expected to reflect what is actually on screen: a backend that can tell
+    /// which workspace is focused should either omit windows from other workspaces or mark
+    /// them [`WmWindow::hidden`]. Window mode's highlight and its crop both come from this
+    /// list, so a stale foreign window would outline — and capture — the wrong pixels.
+    /// Windows whose geometry the backend cannot place are likewise reported as `hidden` (or
+    /// omitted); an empty list is fine and means "fall back to the focused window".
     async fn clients(&self) -> Result<Vec<WmWindow>>;
 
     /// Name of the focused output.
