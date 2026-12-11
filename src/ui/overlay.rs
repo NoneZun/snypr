@@ -1289,6 +1289,55 @@ fn stitched_origin(_stitched: &CapturedImage) -> (i32, i32) {
     origin.unwrap_or((0, 0))
 }
 
+/// Fallback wait when a frame clock cannot be reached (no surface yet, non-GTK backend).
+/// Same magnitude as the selector's pre-dismiss blank, i.e. one or two frames on any panel.
+const FREEZE_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Wait for the next compositor frame of the window that hosted the toolbar we just hid.
+///
+/// The 16 ms parking commit in [`run_draw_save`] is enough for *input routing* (the
+/// compositor sees the keyboard-mode swap), but not for *pixels*: GTK has not necessarily
+/// painted the toolbar-less surface yet, so a screencopy request could still capture the
+/// toolbar and burn its ghost into the freeze frame. Block on the surface's frame clock
+/// `after-paint` instead — that signal fires once the frame really is in the buffer — with a
+/// bounded fallback so a stopped clock can never wedge the Save flow.
+async fn wait_for_frame_without_toolbar(toolbar: &gtk4::Widget) {
+    let Some(window) = toolbar
+        .root()
+        .and_then(|root| root.downcast::<gtk4::Window>().ok())
+    else {
+        glib::timeout_future(FREEZE_FRAME_WAIT).await;
+        return;
+    };
+    let Some(surface) = window.surface() else {
+        glib::timeout_future(FREEZE_FRAME_WAIT).await;
+        return;
+    };
+
+    let clock = surface.frame_clock();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx = Rc::new(RefCell::new(Some(tx)));
+    let handler = clock.connect_after_paint(move |_| {
+        if let Some(tx) = tx.borrow_mut().take() {
+            let _ = tx.send(());
+        }
+    });
+    window.queue_draw();
+
+    tokio::select! {
+        _ = rx => {}
+        _ = glib::timeout_future(FREEZE_FRAME_WAIT) => {
+            tracing::debug!(
+                timeout_ms = FREEZE_FRAME_WAIT.as_millis() as u64,
+                "draw-save: frame clock did not tick; freezing anyway"
+            );
+        }
+    }
+    // The draw overlay survives the selector cycle, so its frame clock (and this handler)
+    // would otherwise accumulate one closure per Save.
+    clock.disconnect(handler);
+}
+
 /// Runs on the GLib main context (`spawn_local`). Long-running async work (the actual
 /// `WlrCapturer::capture` + `Outputs::write_png`) is offloaded onto the tokio runtime via
 /// `runtime.spawn`, then awaited from here — the GTK loop stays responsive while the
@@ -1326,30 +1375,34 @@ async fn run_draw_save(
     // which the eventual capture will also contain) becomes a still image for the whole
     // selection phase. Runs on the draw runtime because the GLib main context has no tokio
     // reactor for `spawn_blocking`-backed capture.
-    let frozen = match draw_save
-        .runtime
-        .spawn(crate::capture::freeze::FrozenDesktop::capture())
-        .await
-    {
-        Ok(Ok(frame)) if !frame.is_empty() => Some(frame),
-        Ok(Ok(_)) => {
-            tracing::warn!("draw-save: freeze returned no outputs; selector background stays live");
-            None
+    let frozen = if crate::capture::freeze::freeze_enabled() {
+        wait_for_frame_without_toolbar(&toolbar_widget).await;
+        match draw_save
+            .runtime
+            .spawn(crate::capture::freeze::FrozenDesktop::capture())
+            .await
+        {
+            Ok(Ok(frame)) => Some(frame),
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "draw-save: freeze capture failed; selector background stays live"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "draw-save: freeze task panicked; selector background stays live"
+                );
+                None
+            }
         }
-        Ok(Err(err)) => {
-            tracing::warn!(
-                error = %err,
-                "draw-save: freeze capture failed; selector background stays live"
-            );
-            None
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "draw-save: freeze task panicked; selector background stays live"
-            );
-            None
-        }
+    } else {
+        tracing::debug!(
+            "draw-save: freeze disabled via SNYPR_FREEZE; selector background stays live"
+        );
+        None
     };
 
     // The draw overlay is itself an annotation surface, so the selector must not offer

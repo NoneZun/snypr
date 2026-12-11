@@ -60,7 +60,27 @@ impl Capturer for WlrCapturer {
 
     async fn capture(&self, selection: Selection, cursor: bool) -> Result<Vec<CapturedImage>> {
         let sel = selection.clone();
-        tokio::task::spawn_blocking(move || capture_blocking(sel, cursor))
+        tokio::task::spawn_blocking(move || capture_blocking(sel, cursor, false))
+            .await
+            .map_err(|e| anyhow!("capture task panicked: {e}"))?
+    }
+}
+
+impl WlrCapturer {
+    /// Like [`Capturer::capture`], but a single output failing (negotiation, buffer copy,
+    /// disconnect mid-flight) is skipped with a warning instead of aborting the whole batch.
+    ///
+    /// Meant for the selector's freeze frame: painting every other monitor from a still image
+    /// is strictly better than letting one flaky output drag all of them back to the live
+    /// desktop. The regular screenshot path keeps the strict behaviour, where silently missing
+    /// a monitor would corrupt the saved image.
+    pub async fn capture_best_effort(
+        &self,
+        selection: Selection,
+        cursor: bool,
+    ) -> Result<Vec<CapturedImage>> {
+        let sel = selection.clone();
+        tokio::task::spawn_blocking(move || capture_blocking(sel, cursor, true))
             .await
             .map_err(|e| anyhow!("capture task panicked: {e}"))?
     }
@@ -305,7 +325,11 @@ fn enumerate_outputs() -> Result<Vec<Output>> {
         .collect())
 }
 
-fn capture_blocking(selection: Selection, cursor: bool) -> Result<Vec<CapturedImage>> {
+fn capture_blocking(
+    selection: Selection,
+    cursor: bool,
+    best_effort: bool,
+) -> Result<Vec<CapturedImage>> {
     let conn = Connection::connect_to_env().context("connecting to wayland display")?;
     let (globals, mut queue) = registry_queue_init::<AppData>(&conn)?;
     let qh = queue.handle();
@@ -347,29 +371,55 @@ fn capture_blocking(selection: Selection, cursor: bool) -> Result<Vec<CapturedIm
         !d.frames.iter().any(|f| f.format.is_none() && !f.failed)
     })?;
     if let Some(f) = data.frames.iter().find(|f| f.failed) {
-        bail!("compositor failed initial frame negotiation: {:?}", f.error);
+        if !best_effort {
+            bail!("compositor failed initial frame negotiation: {:?}", f.error);
+        }
+        tracing::warn!(
+            error = ?f.error,
+            "freeze: an output failed frame negotiation; skipping that output"
+        );
     }
 
     // Allocate SHM buffers and submit copies.
     let total_bytes: usize = data
         .frames
         .iter()
+        .filter(|f| !f.failed && f.format.is_some())
         .map(|f| (f.stride * f.height) as usize)
         .sum();
     let pool = SlotPool::new(total_bytes.max(4096), &data.shm).context("creating SHM pool")?;
     data.pool = Some(pool);
 
-    for slot in data.frames.iter_mut() {
+    for (i, slot) in data.frames.iter_mut().enumerate() {
+        if slot.failed {
+            continue;
+        }
+        let Some(negotiated) = slot.format else {
+            // Defensive: `wait_until` above guarantees every non-failed slot has a format.
+            slot.failed = true;
+            continue;
+        };
+        let output_name = targets.get(i).map_or("?", |(_, o)| o.name.as_str());
+        let format = wl_shm_format(negotiated);
         let pool = data.pool.as_mut().expect("pool just installed");
-        let format = wl_shm_format(slot.format.expect("buffer event set the format"));
-        let (buffer, _canvas) = pool
-            .create_buffer(
-                slot.width as i32,
-                slot.height as i32,
-                slot.stride as i32,
-                format,
-            )
-            .context("creating SHM buffer")?;
+        let buffer = match pool.create_buffer(
+            slot.width as i32,
+            slot.height as i32,
+            slot.stride as i32,
+            format,
+        ) {
+            Ok((buffer, _canvas)) => buffer,
+            Err(err) if best_effort => {
+                tracing::warn!(
+                    output = output_name,
+                    error = %err,
+                    "freeze: could not allocate an SHM buffer; skipping that output"
+                );
+                slot.failed = true;
+                continue;
+            }
+            Err(err) => return Err(err).context("creating SHM buffer"),
+        };
         slot.frame.copy(buffer.wl_buffer());
         slot.buffer = Some(buffer);
     }
@@ -381,18 +431,38 @@ fn capture_blocking(selection: Selection, cursor: bool) -> Result<Vec<CapturedIm
     // Collect results.
     let mut results = Vec::with_capacity(data.frames.len());
     for (i, slot) in data.frames.iter().enumerate() {
+        let (_, output) = &targets[i];
         if slot.failed {
-            bail!("frame copy failed for target {i}: {:?}", slot.error);
+            if !best_effort {
+                bail!("frame copy failed for target {i}: {:?}", slot.error);
+            }
+            tracing::warn!(
+                output = %output.name,
+                error = ?slot.error,
+                "freeze: output failed frame copy; skipping that output"
+            );
+            continue;
         }
         let pool = data.pool.as_mut().expect("pool present");
-        let canvas = pool
-            .canvas(slot.buffer.as_ref().expect("buffer present"))
-            .ok_or_else(|| anyhow!("SHM canvas not available for frame {i}"))?;
+        let canvas = match slot.buffer.as_ref().and_then(|buffer| pool.canvas(buffer)) {
+            Some(canvas) => canvas,
+            None if best_effort => {
+                tracing::warn!(
+                    output = %output.name,
+                    "freeze: SHM canvas unavailable; skipping that output"
+                );
+                continue;
+            }
+            None => return Err(anyhow!("SHM canvas not available for frame {i}")),
+        };
+        let Some(negotiated) = slot.format else {
+            if best_effort {
+                continue;
+            }
+            bail!("frame {i} never reported a wl_shm format");
+        };
         let pixels: Arc<[u8]> = Arc::from(canvas.to_vec().into_boxed_slice());
-        let (_, output) = &targets[i];
-        let format = pixel_format_from_shm(wl_shm_format(
-            slot.format.expect("buffer event set the format"),
-        ));
+        let format = pixel_format_from_shm(wl_shm_format(negotiated));
         results.push(CapturedImage {
             width: slot.width,
             height: slot.height,

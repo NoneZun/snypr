@@ -34,7 +34,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 use crate::annotate::select;
 use crate::capture::Selection;
-use crate::capture::freeze::{FrozenDesktop, FrozenSlice};
+use crate::capture::freeze::{FrozenDesktop, FrozenSlice, freeze_enabled};
 use crate::capture::region::Rect;
 use crate::context::Ctx;
 use crate::i18n::fl;
@@ -104,12 +104,16 @@ pub async fn pick_region(
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<SelectorOutcome>>();
     // Freeze the desktop *before* any selector surface maps, so the frame cannot contain our
     // own chrome. This is what makes the whole selection phase a still image instead of the
-    // live desktop. Failure (no screencopy support, compositor hiccup) is non-fatal: the
-    // selector then keeps its historical transparent-background behaviour.
-    let frozen = grab_frozen_desktop().await;
-    let clients = fetch_clients_or_warn().await;
-    let focused_monitor = fetch_focused_monitor_or_log().await;
-    let focused_window = fetch_active_window_or_log().await;
+    // live desktop. The grab runs concurrently with the window-manager lookups: the freeze is
+    // already bounded by its own timeout, and the IPC calls must not add to the time between
+    // the shortcut and the selector appearing. Failure (no screencopy support, compositor
+    // hiccup, timeout) is non-fatal: the selector keeps its historical live background.
+    let (frozen, clients, focused_monitor, focused_window) = tokio::join!(
+        grab_frozen_desktop(),
+        fetch_clients_or_warn(),
+        fetch_focused_monitor_or_log(),
+        fetch_active_window_or_log(),
+    );
     let style = ctx.config.ui.selector.clone();
     let initial_mode: ModeKind = ctx.config.capture.initial_mode.into();
     tokio::task::spawn_blocking(move || {
@@ -229,24 +233,16 @@ fn post_dismiss_grace() -> std::time::Duration {
 
 /// Capture the desktop once, for the selector's frozen background.
 ///
-/// Failures are logged and swallowed: a compositor without `zwlr_screencopy_manager_v1` (or a
-/// transient capture error) must still get a usable selector, just with the historical live
-/// background. Same for an empty result — there is nothing to paint in that case.
+/// Failures are logged and swallowed: a compositor without `zwlr_screencopy_manager_v1`, a
+/// timeout (see [`crate::capture::freeze::FREEZE_CAPTURE_TIMEOUT`]) or `SNYPR_FREEZE=0` must
+/// still get a usable selector, just with the historical live background.
 async fn grab_frozen_desktop() -> Option<FrozenDesktop> {
+    if !freeze_enabled() {
+        tracing::debug!("freeze: disabled via SNYPR_FREEZE; selector background stays live");
+        return None;
+    }
     match FrozenDesktop::capture().await {
-        Ok(frame) if !frame.is_empty() => {
-            tracing::debug!(
-                outputs = frame.output_count(),
-                "freeze: captured selector background"
-            );
-            Some(frame)
-        }
-        Ok(_) => {
-            tracing::warn!(
-                "freeze: screencopy returned no outputs; selector background stays live"
-            );
-            None
-        }
+        Ok(frame) => Some(frame),
         Err(err) => {
             tracing::warn!(
                 error = %err,
@@ -269,6 +265,47 @@ fn memory_format(format: crate::capture::PixelFormat) -> gtk4::gdk::MemoryFormat
     }
 }
 
+/// Opaque backdrop for a monitor whose slice is missing while other monitors are frozen.
+/// Deliberately opaque: a translucent dim would still show a playing video through it, which
+/// is exactly the live-vs-frozen inconsistency this avoids.
+const FREEZE_FALLBACK: gtk4::gdk::RGBA = gtk4::gdk::RGBA::new(0.06, 0.06, 0.07, 1.0);
+
+/// Paint the overlay's background layer and report whether the surface must stay blank.
+///
+/// Pre-dismiss (`blanked`), the whole surface is filled with an explicit transparent colour so
+/// GTK actually submits a new (empty) `wl_buffer` to the compositor. Returning here without
+/// `snapshot.append_*` would let GTK skip the redraw entirely, the compositor would keep our
+/// last coloured frame as the surface contents, and Hyprland's layer `fadeOut` animation would
+/// happily fade that into the screenshot. See [`SelectorOverlay::blank`].
+///
+/// Otherwise the frozen slice is painted first, so every piece of chrome (dim veils, window
+/// highlight, region rectangle, mode badge, countdown) composites on top of one still frame.
+/// When the frame exists but this monitor has no slice (`opaque_backdrop`), a solid colour
+/// fills the surface; without any freeze (`opaque_backdrop == false`, i.e. `SNYPR_FREEZE=0`
+/// or no screencopy support) the surface stays transparent and shows the live desktop, which
+/// is the historical behaviour.
+fn paint_background(
+    snapshot: &gtk4::Snapshot,
+    w: f32,
+    h: f32,
+    blanked: bool,
+    frozen: Option<&gtk4::gdk::Texture>,
+    opaque_backdrop: bool,
+) -> bool {
+    let rect = graphene::Rect::new(0.0, 0.0, w, h);
+    if blanked {
+        let transparent = gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 0.0);
+        snapshot.append_color(&transparent, &rect);
+        return true;
+    }
+    match frozen {
+        Some(texture) => snapshot.append_texture(texture, &rect),
+        None if opaque_backdrop => snapshot.append_color(&FREEZE_FALLBACK, &rect),
+        None => {}
+    }
+    false
+}
+
 /// Upload one monitor's frozen slice as an opaque `gdk::Texture`.
 ///
 /// The texture keeps the capture's native (device) resolution and is painted onto the monitor's
@@ -276,7 +313,10 @@ fn memory_format(format: crate::capture::PixelFormat) -> gtk4::gdk::MemoryFormat
 /// downscaling to logical size here would blur HiDPI screens.
 fn frozen_texture(slice: &FrozenSlice) -> gtk4::gdk::Texture {
     let format = memory_format(slice.format);
-    let bytes = glib::Bytes::from(&slice.pixels);
+    // `from` would copy the whole slice (tens of MB on a 2× display); `from_owned` adopts the
+    // `Arc<[u8]>` instead. The texture and the slice then share the same buffer, which is fine:
+    // slices are immutable once oriented.
+    let bytes = glib::Bytes::from_owned(slice.pixels.clone());
     gtk4::gdk::MemoryTexture::new(
         slice.width as i32,
         slice.height as i32,
@@ -729,6 +769,10 @@ fn build_overlays(
 
     let mut windows = Vec::with_capacity(monitor_infos.len());
     let style = Rc::new(style);
+    // A freeze was requested and succeeded for *some* output. Monitors with no matching slice
+    // then get an opaque backdrop instead of a transparent hole, so a partially failed capture
+    // never lets the live desktop (video, animations) bleed through next to frozen monitors.
+    let freeze_backdrop = frozen.is_some();
     for (info, monitor) in monitor_infos {
         shared.monitors.borrow_mut().push(info.clone());
         // One frozen slice per monitor, matched by connector name (or logical geometry) and
@@ -746,16 +790,22 @@ fn build_overlays(
                         h: geo.height() as u32,
                     },
                 )
-                .map(|slice| frozen_texture(&slice))
+                .map(frozen_texture)
         });
-        if texture.is_none() && frozen.is_some() {
+        if texture.is_none() && freeze_backdrop {
             tracing::warn!(
                 monitor = ?info.connector,
-                "freeze: no captured output for this monitor; its background stays live"
+                "freeze: no captured output for this monitor; painting an opaque backdrop"
             );
         }
         windows.push(spawn_monitor_overlay(
-            app, &monitor, info, &shared, &style, texture,
+            app,
+            &monitor,
+            info,
+            &shared,
+            &style,
+            texture,
+            freeze_backdrop,
         ));
     }
 
@@ -821,6 +871,7 @@ fn spawn_monitor_overlay(
     shared: &SharedState,
     style: &Rc<crate::config::SelectorStyleConfig>,
     frozen: Option<gtk4::gdk::Texture>,
+    freeze_backdrop: bool,
 ) -> gtk4::ApplicationWindow {
     let geo = monitor.geometry();
     let mon_w = geo.width();
@@ -859,6 +910,7 @@ fn spawn_monitor_overlay(
         info.index,
         (**style).clone(),
         frozen,
+        freeze_backdrop,
     );
     area.set_hexpand(true);
     area.set_vexpand(true);
@@ -1821,6 +1873,7 @@ impl SelectorOverlay {
         monitor_index: usize,
         style: crate::config::SelectorStyleConfig,
         frozen: Option<gtk4::gdk::Texture>,
+        freeze_backdrop: bool,
     ) -> Self {
         let obj: Self = glib::Object::new();
         let imp = obj.imp();
@@ -1828,6 +1881,7 @@ impl SelectorOverlay {
         imp.monitor_index.set(monitor_index);
         imp.style.replace(style);
         imp.frozen.replace(frozen);
+        imp.backdrop.set(freeze_backdrop);
         obj
     }
 
@@ -1887,6 +1941,9 @@ mod imp {
         /// instead of the live desktop. `None` when capture was unavailable (the surface then
         /// stays transparent, i.e. the old behaviour).
         pub frozen: RefCell<Option<gtk4::gdk::Texture>>,
+        /// `true` when a freeze frame exists but this monitor has no slice for it: paint an
+        /// opaque backdrop instead of leaving a transparent hole (see [`super::FREEZE_FALLBACK`]).
+        pub backdrop: Cell<bool>,
     }
 
     impl Default for SelectorOverlay {
@@ -1899,6 +1956,7 @@ mod imp {
                 blanked: Cell::new(false),
                 hover_cursor: Cell::new(None),
                 frozen: RefCell::new(None),
+                backdrop: Cell::new(false),
             }
         }
     }
@@ -1920,24 +1978,19 @@ mod imp {
                 return;
             }
 
-            // Pre-dismiss: paint an explicit transparent fill over the whole surface so
-            // GTK actually submits a new (empty) `wl_buffer` to the compositor. Returning
-            // here without `snapshot.append_*` would let GTK skip the redraw entirely, the
-            // compositor would keep our last colored frame as the surface contents, and
-            // Hyprland's layer `fadeOut` animation would happily fade that into the
-            // screenshot. See [`super::SelectorOverlay::blank`].
-            if self.blanked.get() {
-                let transparent = gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 0.0);
-                snapshot.append_color(&transparent, &graphene::Rect::new(0.0, 0.0, w, h));
+            // Background first, then everything else composites on top of it. Handles the
+            // pre-dismiss blank, the frozen slice (device-resolution, stretched to the
+            // surface's logical size so a 2× monitor stays pixel-sharp) and the opaque
+            // backdrop for monitors missing from a partial freeze.
+            if super::paint_background(
+                snapshot,
+                w,
+                h,
+                self.blanked.get(),
+                self.frozen.borrow().as_ref(),
+                self.backdrop.get(),
+            ) {
                 return;
-            }
-
-            // Frozen background first: everything below (dim veils, window highlight, region
-            // chrome, mode badge, countdown) composites on top of this one still frame. The
-            // texture is device-resolution and stretched to the surface's logical size, which
-            // is exactly the monitor's geometry, so a 2× monitor stays pixel-sharp.
-            if let Some(texture) = self.frozen.borrow().as_ref() {
-                snapshot.append_texture(texture, &graphene::Rect::new(0.0, 0.0, w, h));
             }
 
             let monitor_index = self.monitor_index.get();
@@ -2277,31 +2330,53 @@ mod tests {
         }
     }
 
-    fn slice() -> FrozenSlice {
-        FrozenSlice {
-            width: 4,
-            height: 2,
-            stride: 16,
-            pixels: std::sync::Arc::from(vec![0x80u8; 32].into_boxed_slice()),
+    /// 2×1 BGRA premultiplied texture: left red, right blue.
+    fn red_blue_texture() -> gtk4::gdk::Texture {
+        let mut px = vec![0u8; 8];
+        px[0..4].copy_from_slice(&[0, 0, 0xFF, 0xFF]);
+        px[4..8].copy_from_slice(&[0xFF, 0, 0, 0xFF]);
+        frozen_texture(&FrozenSlice {
+            width: 2,
+            height: 1,
+            stride: 8,
+            pixels: std::sync::Arc::from(px.into_boxed_slice()),
             format: crate::capture::PixelFormat::Bgra,
+            source: None,
+        })
+    }
+
+    /// Render `snapshot` onto a 4×4 surface prefilled with `background` and return the surface.
+    fn render_on(snapshot: gtk4::Snapshot, background: (u8, u8, u8)) -> cairo::ImageSurface {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 4, 4).expect("surface");
+        {
+            let cr = cairo::Context::new(&surface).expect("cairo");
+            cr.set_source_rgb(
+                background.0 as f64 / 255.0,
+                background.1 as f64 / 255.0,
+                background.2 as f64 / 255.0,
+            );
+            cr.paint().expect("prefill");
+            // No node means the widget painted nothing at all — leave the prefill intact,
+            // which is exactly what the live-desktop behaviour has to look like.
+            if let Some(node) = snapshot.to_node() {
+                node.draw(&cr);
+            }
         }
+        surface.flush();
+        surface
+    }
+
+    fn rgb_at(surface: &mut cairo::ImageSurface, x: usize, y: usize) -> (u8, u8, u8) {
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("pixels");
+        let i = y * stride + x * 4;
+        (data[i + 2], data[i + 1], data[i])
     }
 
     #[test]
     fn frozen_texture_is_painted_across_the_whole_surface_rect() {
         require_gtk!();
-        use std::sync::Arc;
-        // 2x1 BGRA premultiplied: left red, right blue.
-        let mut px = vec![0u8; 8];
-        px[0..4].copy_from_slice(&[0, 0, 0xFF, 0xFF]);
-        px[4..8].copy_from_slice(&[0xFF, 0, 0, 0xFF]);
-        let texture = frozen_texture(&FrozenSlice {
-            width: 2,
-            height: 1,
-            stride: 8,
-            pixels: Arc::from(px.into_boxed_slice()),
-            format: crate::capture::PixelFormat::Bgra,
-        });
+        let texture = red_blue_texture();
         let snapshot = gtk4::Snapshot::new();
         snapshot.append_texture(&texture, &graphene::Rect::new(0.0, 0.0, 4.0, 4.0));
         let node = snapshot.to_node().expect("a render node");
@@ -2327,6 +2402,66 @@ mod tests {
     }
 
     #[test]
+    fn background_paints_the_frozen_texture() {
+        require_gtk!();
+        let texture = red_blue_texture();
+        let snapshot = gtk4::Snapshot::new();
+        let blank = paint_background(&snapshot, 4.0, 4.0, false, Some(&texture), false);
+        assert!(!blank, "a normal frame is not a pre-dismiss blank");
+        let mut surface = render_on(snapshot, (0, 255, 0));
+        let left = rgb_at(&mut surface, 0, 0);
+        assert!(
+            left.0 > 200 && left.1 < 40,
+            "the frozen slice must cover the prefill: {left:?}"
+        );
+    }
+
+    #[test]
+    fn blank_background_hides_the_frozen_texture() {
+        require_gtk!();
+        let texture = red_blue_texture();
+        let snapshot = gtk4::Snapshot::new();
+        let blank = paint_background(&snapshot, 4.0, 4.0, true, Some(&texture), true);
+        assert!(blank, "blank() must short-circuit the rest of the chrome");
+        // Draw the (transparent) blank frame over an opaque blue prefill: nothing of the red
+        // frozen slice may survive into the frame the compositor grabs next.
+        let mut surface = render_on(snapshot, (0, 0, 255));
+        let px = rgb_at(&mut surface, 0, 0);
+        assert!(
+            px.0 < 40 && px.2 > 200,
+            "blank() leaked the frozen texture into the pre-dismiss frame: {px:?}"
+        );
+    }
+
+    #[test]
+    fn missing_slice_paints_an_opaque_backdrop() {
+        require_gtk!();
+        let snapshot = gtk4::Snapshot::new();
+        let blank = paint_background(&snapshot, 4.0, 4.0, false, None, true);
+        assert!(!blank);
+        let mut surface = render_on(snapshot, (0, 255, 0));
+        let px = rgb_at(&mut surface, 2, 2);
+        assert!(
+            px.0 < 40 && px.1 < 40,
+            "a monitor without a frozen slice must not show the live (green) desktop: {px:?}"
+        );
+    }
+
+    #[test]
+    fn no_freeze_leaves_the_background_transparent() {
+        require_gtk!();
+        let snapshot = gtk4::Snapshot::new();
+        let blank = paint_background(&snapshot, 4.0, 4.0, false, None, false);
+        assert!(!blank);
+        let mut surface = render_on(snapshot, (0, 255, 0));
+        assert_eq!(
+            rgb_at(&mut surface, 2, 2),
+            (0, 255, 0),
+            "SNYPR_FREEZE=0 keeps the live background"
+        );
+    }
+
+    #[test]
     fn memory_format_follows_the_captured_byte_order() {
         assert_eq!(
             memory_format(crate::capture::PixelFormat::Bgra),
@@ -2337,15 +2472,6 @@ mod tests {
             memory_format(crate::capture::PixelFormat::Rgba),
             gtk4::gdk::MemoryFormat::R8g8b8a8Premultiplied
         );
-    }
-
-    #[test]
-    fn frozen_slice_layout_matches_the_surface_rect_it_is_painted_into() {
-        // The widget paints the slice at (0, 0, w, h) of the monitor's logical surface, so the
-        // texture has to be a whole number of device pixels per logical pixel.
-        let slice = slice();
-        assert_eq!(slice.stride, slice.width * 4);
-        assert_eq!(slice.pixels.len(), (slice.stride * slice.height) as usize);
     }
 
     #[test]
