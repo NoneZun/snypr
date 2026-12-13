@@ -16,6 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
@@ -654,32 +655,6 @@ impl Toolbar {
                 modifiers: gdk4::ModifierType::empty(),
             });
             modes.push((entry.kind, btn, id));
-        }
-
-        // 工具条自身的滚轮切换。
-        {
-            let wheel_modes: Rc<Vec<gtk4::ToggleButton>> =
-                Rc::new(modes.iter().map(|(_, b, _)| b.clone()).collect());
-            if wheel_modes.len() > 1 {
-                let scroll =
-                    gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
-                scroll.connect_scroll(move |_, _dx, dy| {
-                    if dy == 0.0 {
-                        return glib::Propagation::Proceed;
-                    }
-                    let btns = &*wheel_modes;
-                    let idx = btns.iter().position(|b| b.is_active()).unwrap_or(0);
-                    let n = btns.len();
-                    let next = if dy > 0.0 {
-                        (idx + 1) % n
-                    } else {
-                        (idx + n - 1) % n
-                    };
-                    btns[next].set_active(true);
-                    glib::Propagation::Stop
-                });
-                widget.add_controller(scroll);
-            }
         }
 
         if !spec.modes.is_empty() && !spec.tools.is_empty() {
@@ -1575,7 +1550,7 @@ impl Toolbar {
         self.emit(ToolbarAction::Capture);
     }
 
-    /// 在窗口上挂滚轮：鼠标在屏幕任何位置滚动都能切换截图模式。
+    /// 在目标上挂滚轮：鼠标在非延时控件区域滚动切换截图模式（带增量累积与防抖）。
     pub fn install_wheel(&self, target: &impl IsA<gtk4::Widget>) {
         let btns: Rc<Vec<gtk4::ToggleButton>> =
             Rc::new(self.state.modes.iter().map(|(_, b, _)| b.clone()).collect());
@@ -1583,21 +1558,36 @@ impl Toolbar {
             return;
         }
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
-        // Capture 阶段先拿到滚轮，避免被子控件吃掉。
-        scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let acc = Rc::new(Cell::new(0.0f64));
+        let last_switch = Rc::new(Cell::new(None::<Instant>));
+        let debounce = Duration::from_millis(90);
         scroll.connect_scroll(move |_, _dx, dy| {
             if dy == 0.0 {
                 return glib::Propagation::Proceed;
             }
+            let next_acc = acc.get() + dy;
+            let step_threshold = 0.65;
+            if next_acc.abs() < step_threshold {
+                acc.set(next_acc);
+                return glib::Propagation::Proceed;
+            }
+            acc.set(0.0);
+            let now = Instant::now();
+            if let Some(prev) = last_switch.get()
+                && now.duration_since(prev) < debounce
+            {
+                return glib::Propagation::Proceed;
+            }
+            last_switch.set(Some(now));
             let idx = btns.iter().position(|b| b.is_active()).unwrap_or(0);
             let n = btns.len();
-            let next = if dy > 0.0 {
+            let next = if next_acc > 0.0 {
                 (idx + 1) % n
             } else {
                 (idx + n - 1) % n
             };
             btns[next].set_active(true);
-            glib::Propagation::Stop
+            glib::Propagation::Proceed
         });
         target.add_controller(scroll);
     }

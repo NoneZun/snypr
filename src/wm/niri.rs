@@ -103,6 +103,10 @@ struct WindowRaw {
     title: Option<String>,
     app_id: Option<String>,
     workspace_id: Option<u64>,
+    #[serde(default)]
+    is_floating: bool,
+    #[serde(default)]
+    is_focused: bool,
     layout: WindowLayoutRaw,
 }
 
@@ -151,31 +155,36 @@ fn socket_path() -> Result<PathBuf> {
 /// Send `request` over a fresh connection and return the decoded `Response`.
 async fn query(request: &Request) -> Result<Response> {
     let path = socket_path().context("locating Niri IPC socket")?;
-    let mut stream = UnixStream::connect(&path)
+    let fut = async {
+        let mut stream = UnixStream::connect(&path)
+            .await
+            .with_context(|| format!("connecting to Niri IPC at {}", path.display()))?;
+        let mut payload = serde_json::to_vec(request).context("encoding Niri IPC request")?;
+        payload.push(b'\n');
+        stream
+            .write_all(&payload)
+            .await
+            .context("writing Niri IPC request")?;
+        stream
+            .shutdown()
+            .await
+            .context("closing Niri IPC write side")?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .context("reading Niri IPC response")?;
+        let reply: Reply = serde_json::from_str(line.trim_end())
+            .with_context(|| format!("parsing Niri IPC response: {line}"))?;
+        match reply {
+            Reply::Ok(response) => Ok(response),
+            Reply::Err(message) => bail!("Niri IPC request failed: {message}"),
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(250), fut)
         .await
-        .with_context(|| format!("connecting to Niri IPC at {}", path.display()))?;
-    let mut payload = serde_json::to_vec(request).context("encoding Niri IPC request")?;
-    payload.push(b'\n');
-    stream
-        .write_all(&payload)
-        .await
-        .context("writing Niri IPC request")?;
-    stream
-        .shutdown()
-        .await
-        .context("closing Niri IPC write side")?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .context("reading Niri IPC response")?;
-    let reply: Reply = serde_json::from_str(line.trim_end())
-        .with_context(|| format!("parsing Niri IPC response: {line}"))?;
-    match reply {
-        Reply::Ok(response) => Ok(response),
-        Reply::Err(message) => bail!("Niri IPC request failed: {message}"),
-    }
+        .with_context(|| format!("Niri IPC request timed out after 250ms at {}", path.display()))?
 }
 
 async fn request_focused_window() -> Result<Option<WindowRaw>> {
@@ -241,8 +250,9 @@ fn workspace_outputs(workspaces: &[WorkspaceRaw]) -> HashMap<u64, String> {
         .collect()
 }
 
-/// `(at, size)`, matching [`WmWindow`]/[`ActiveWindow`]'s own geometry fields.
-type ResolvedGeometry = (Option<(i32, i32)>, Option<(u32, u32)>);
+/// `(at, size, offscreen)`, matching [`WmWindow`]/[`ActiveWindow`]'s own geometry fields plus
+/// whether the window's resolved rect had an empty intersection with its output.
+type ResolvedGeometry = (Option<(i32, i32)>, Option<(u32, u32)>, bool);
 
 /// Resolve a window's absolute logical-pixel rect from its tile layout and its workspace's
 /// output. The tile size is always known (Niri reports it unconditionally), but the position
@@ -265,50 +275,57 @@ fn resolve_rect(
         layout.tile_size.1.round().max(0.0) as u32,
     );
     let (Some((vx, vy)), Some(name)) = (layout.tile_pos_in_workspace_view, output_name) else {
-        return (None, Some(size));
+        return (None, Some(size), false);
     };
     let Some(logical) = outputs.get(name).and_then(|o| o.logical.as_ref()) else {
-        return (None, Some(size));
+        return (None, Some(size), false);
     };
     let at = (vx.round() as i32 + logical.x, vy.round() as i32 + logical.y);
-    let (x, y, w, h) = clip_to_output((at.0, at.1, size.0, size.1), logical);
-    (Some((x, y)), Some((w, h)))
+    match clip_to_output((at.0, at.1, size.0, size.1), logical) {
+        Some((x, y, w, h)) => (Some((x, y)), Some((w, h)), false),
+        None => (Some(at), Some(size), true),
+    }
 }
 
 /// Intersect `(x, y, w, h)` — a window rect in compositor logical coordinates — with the
 /// output it lives on, so a window never extends past the monitor it is rendered on.
 ///
-/// Falls back to the unclipped rect when either side lacks usable geometry, or when the
-/// intersection is empty (a stale reply for a window that is no longer where Niri placed it):
-/// a zero-sized candidate would be neither highlightable nor capturable, and hiding it is the
-/// caller's job via `hidden`, not ours.
-fn clip_to_output(rect: (i32, i32, u32, u32), output: &LogicalOutputRaw) -> (i32, i32, u32, u32) {
+/// Falls back to the unclipped rect only when the output lacks usable geometry; returns `None`
+/// when the intersection is empty so off-screen windows do not spill onto neighbouring outputs.
+fn clip_to_output(
+    rect: (i32, i32, u32, u32),
+    output: &LogicalOutputRaw,
+) -> Option<(i32, i32, u32, u32)> {
     let (x, y, w, h) = rect;
     if output.w == 0 || output.h == 0 {
-        return rect;
+        return Some(rect);
     }
     let left = x.max(output.x);
     let top = y.max(output.y);
     let right = (x + w as i32).min(output.x + output.w as i32);
     let bottom = (y + h as i32).min(output.y + output.h as i32);
     if right <= left || bottom <= top {
-        return rect;
+        return None;
     }
-    (left, top, (right - left) as u32, (bottom - top) as u32)
+    Some((left, top, (right - left) as u32, (bottom - top) as u32))
 }
 
 async fn active_window() -> Result<ActiveWindow> {
     let window = request_focused_window()
         .await?
         .ok_or_else(|| anyhow!("{}", crate::i18n::fl!("error-no-active-window")))?;
-    let workspaces = request_workspaces().await?;
-    let outputs = request_outputs().await?;
+    let (workspaces, outputs) = tokio::try_join!(request_workspaces(), request_outputs())?;
     let ws_outputs = workspace_outputs(&workspaces);
     let output_name = window
         .workspace_id
         .and_then(|id| ws_outputs.get(&id))
         .cloned();
-    let (at, size) = resolve_rect(&window.layout, output_name.as_deref(), &outputs);
+    let (at, size, offscreen) = resolve_rect(&window.layout, output_name.as_deref(), &outputs);
+    let (at, size) = if offscreen {
+        (None, Some((0, 0)))
+    } else {
+        (at, size)
+    };
     Ok(ActiveWindow {
         title: window.title.unwrap_or_default(),
         class: window.app_id.unwrap_or_default(),
@@ -334,26 +351,36 @@ async fn active_window() -> Result<ActiveWindow> {
 /// instead of emptied, so a degraded IPC reply never silently disables Window mode;
 /// geometry-less windows are still marked `hidden` in that case.
 async fn clients() -> Result<Vec<WmWindow>> {
-    let windows = request_windows().await?;
+    let (windows, workspaces_res, outputs) = tokio::try_join!(
+        request_windows(),
+        async { Ok::<_, anyhow::Error>(request_workspaces().await) },
+        request_outputs(),
+    )?;
     // Best-effort: without the workspace list nothing can be scoped (nor placed on an output),
     // but the window list itself is still worth returning. Callers treat unplaceable windows as
     // `hidden`, so a failing `Workspaces` reply degrades to "nothing to click" rather than to an
     // error that takes Window mode down entirely.
-    let workspaces = match request_workspaces().await {
+    let workspaces = match workspaces_res {
         Ok(workspaces) => workspaces,
         Err(err) => {
             tracing::debug!(error = %err, "Niri: workspace list unavailable while listing windows");
             Vec::new()
         }
     };
-    let outputs = request_outputs().await?;
     let visible_workspaces = visible_workspace_ids(&workspaces);
     let ws_outputs = workspace_outputs(&workspaces);
 
-    let mut kept = Vec::with_capacity(windows.len());
+    let mut ordered_windows = windows;
+    ordered_windows.sort_by(|a, b| {
+        b.is_floating
+            .cmp(&a.is_floating)
+            .then_with(|| b.is_focused.cmp(&a.is_focused))
+    });
+
+    let mut kept = Vec::with_capacity(ordered_windows.len());
     let mut skipped_other_workspace = 0usize;
     let mut skipped_no_workspace = 0usize;
-    for w in windows {
+    for w in ordered_windows {
         // No workspace id: the window cannot be attributed to what is on screen right now.
         let Some(id) = w.workspace_id else {
             skipped_no_workspace += 1;
@@ -369,7 +396,7 @@ async fn clients() -> Result<Vec<WmWindow>> {
             continue;
         }
         let output_name = ws_outputs.get(&id).cloned();
-        let (at, size) = resolve_rect(&w.layout, output_name.as_deref(), &outputs);
+        let (at, size, offscreen) = resolve_rect(&w.layout, output_name.as_deref(), &outputs);
         kept.push(WmWindow {
             id: w.id.to_string(),
             title: w.title.unwrap_or_default(),
@@ -381,7 +408,7 @@ async fn clients() -> Result<Vec<WmWindow>> {
             mapped: true,
             // Unresolved geometry means we can't place this window; hide it from hit-testing
             // rather than reporting a window with an unknown location as clickable.
-            hidden: at.is_none(),
+            hidden: at.is_none() || offscreen,
         });
     }
     if skipped_other_workspace > 0 || skipped_no_workspace > 0 {
@@ -485,9 +512,15 @@ async fn pump_focus_events(tx: &watch::Sender<Option<String>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::LazyLock;
     use pretty_assertions::assert_eq;
     use serde_json::{Value, json};
     use tokio::net::UnixListener;
+    use tokio::sync::Mutex;
+
+    /// `NIRI_SOCKET` is process-global; serialize async socket tests so concurrent test
+    /// threads don't overwrite each other's temporary socket path mid-request.
+    static SOCKET_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     /// Force a hermetic environment for the socket-resolution tests. Safe because nextest
     /// runs every test in its own process.
@@ -518,15 +551,29 @@ mod tests {
         let body = json!({ "Ok": response }).to_string();
         stream.write_all(body.as_bytes()).await.unwrap();
         stream.write_all(b"\n").await.unwrap();
+        stream.flush().await.unwrap();
     }
 
     /// Serve `responses` in order, each on its own accepted connection — every Niri query
     /// opens a fresh connection, so multi-request free functions (`active_window`, `clients`)
     /// see one `accept()` per request.
     async fn serve_sequence(listener: UnixListener, responses: Vec<Value>) {
+        let mut open_streams = Vec::with_capacity(responses.len());
         for response in responses {
-            serve_once(&listener, &response).await;
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            let mut stream = reader.into_inner();
+            let body = json!({ "Ok": response }).to_string();
+            stream.write_all(body.as_bytes()).await.unwrap();
+            stream.write_all(b"\n").await.unwrap();
+            stream.flush().await.unwrap();
+            open_streams.push(stream);
         }
+        // Keep accepted connections open until all responses are served so concurrent
+        // readers do not see an early EOF/reset before finishing `read_line`.
+        drop(open_streams);
     }
 
     /// Same as [`serve_once`], but answer with `{"Err": message}` (what Niri sends for a
@@ -540,6 +587,7 @@ mod tests {
         let body = json!({ "Err": message }).to_string();
         stream.write_all(body.as_bytes()).await.unwrap();
         stream.write_all(b"\n").await.unwrap();
+        stream.flush().await.unwrap();
     }
 
     fn sample_window() -> Value {
@@ -568,7 +616,8 @@ mod tests {
         let layout: WindowLayoutRaw =
             serde_json::from_value(sample_window()["layout"].clone()).unwrap();
         let outputs: HashMap<String, OutputRaw> = serde_json::from_value(sample_outputs()).unwrap();
-        let (at, size) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        let (at, size, offscreen) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        assert!(!offscreen);
         assert_eq!(at, Some((1930, 20)));
         assert_eq!(size, Some((800, 600)));
     }
@@ -580,7 +629,8 @@ mod tests {
             tile_pos_in_workspace_view: None,
         };
         let outputs: HashMap<String, OutputRaw> = serde_json::from_value(sample_outputs()).unwrap();
-        let (at, size) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        let (at, size, offscreen) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        assert!(!offscreen);
         // The tile size is still reported even when the position can't be resolved.
         assert_eq!(at, None);
         assert_eq!(size, Some((800, 600)));
@@ -591,7 +641,8 @@ mod tests {
         let layout: WindowLayoutRaw =
             serde_json::from_value(sample_window()["layout"].clone()).unwrap();
         let outputs: HashMap<String, OutputRaw> = HashMap::new();
-        let (at, size) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        let (at, size, offscreen) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        assert!(!offscreen);
         assert_eq!(at, None);
         assert_eq!(size, Some((800, 600)));
     }
@@ -612,7 +663,8 @@ mod tests {
             tile_size: (800.0, 600.0),
             tile_pos_in_workspace_view: Some((900.0, 600.0)),
         };
-        let (at, size) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        let (at, size, offscreen) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        assert!(!offscreen);
         assert_eq!(at, Some((2820, 600)));
         assert_eq!(size, Some((100, 100)));
     }
@@ -628,7 +680,8 @@ mod tests {
         .unwrap();
         let layout: WindowLayoutRaw =
             serde_json::from_value(sample_window()["layout"].clone()).unwrap();
-        let (at, size) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        let (at, size, offscreen) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        assert!(!offscreen);
         assert_eq!(at, Some((1930, 20)));
         assert_eq!(size, Some((800, 600)));
     }
@@ -648,7 +701,8 @@ mod tests {
             tile_size: (800.0, 600.0),
             tile_pos_in_workspace_view: Some((900.0, 600.0)),
         };
-        let (at, size) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        let (at, size, offscreen) = resolve_rect(&layout, Some("eDP-1"), &outputs);
+        assert!(offscreen);
         assert_eq!(at, Some((2820, 600)));
         assert_eq!(size, Some((800, 600)));
     }
@@ -711,6 +765,7 @@ mod tests {
 
     #[tokio::test]
     async fn focused_output_parses_focused_output_reply() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -727,6 +782,7 @@ mod tests {
 
     #[tokio::test]
     async fn focused_output_errors_when_nothing_is_focused() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -742,6 +798,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_window_resolves_absolute_position_from_workspace_and_output() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -765,6 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_lists_windows_with_resolved_geometry_and_marks_unresolved_ones_hidden() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -806,6 +864,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_skips_windows_on_other_workspaces_and_windows_without_one() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -861,6 +920,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_keeps_windows_on_another_outputs_active_workspace() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -908,6 +968,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_follows_an_ongoing_workspace_switch() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -955,6 +1016,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_stays_unscoped_when_no_workspace_is_active() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -995,6 +1057,7 @@ mod tests {
 
     #[tokio::test]
     async fn clients_falls_back_to_an_unscoped_list_when_the_workspace_query_fails() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -1020,6 +1083,7 @@ mod tests {
 
     #[tokio::test]
     async fn niri_backend_name_and_socket_path_delegate() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         std::fs::write(&sock, b"").unwrap();
@@ -1032,6 +1096,7 @@ mod tests {
 
     #[tokio::test]
     async fn niri_backend_active_window_delegates_to_the_free_function() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -1052,6 +1117,7 @@ mod tests {
 
     #[tokio::test]
     async fn niri_backend_clients_delegates_to_the_free_function() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -1073,6 +1139,7 @@ mod tests {
 
     #[tokio::test]
     async fn niri_backend_focused_output_delegates_to_the_free_function() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -1089,6 +1156,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_focus_publishes_the_focused_output_after_an_event() {
+        let _guard = SOCKET_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("niri.sock");
         let listener = UnixListener::bind(&sock).unwrap();

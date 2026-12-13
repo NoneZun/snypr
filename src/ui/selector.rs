@@ -944,29 +944,7 @@ fn spawn_monitor_overlay(
     let overlay = gtk4::Overlay::new();
     overlay.set_child(Some(&area));
     shared.host.toolbar().install_shortcuts(&window);
-    shared.host.toolbar().install_wheel(&window);
-
-    // 非自由框选模式下，单击就直接截图。
-    {
-        let toolbar = shared.host.toolbar().clone();
-        let click = gtk4::GestureClick::new();
-        click.set_button(gtk4::gdk::BUTTON_PRIMARY);
-        click.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        click.connect_released(move |_, n_press, _, _| {
-            eprintln!(
-                "[snypr-click] press={n_press} mode={:?}",
-                toolbar.active_mode()
-            );
-            if n_press != 1 {
-                return;
-            }
-            if toolbar.active_mode() == Some(ModeKind::Region) {
-                return;
-            }
-            toolbar.click_capture();
-        });
-        window.add_controller(click);
-    }
+    shared.host.toolbar().install_wheel(&area);
     shared
         .host
         .register(info.index, info.connector.clone(), &overlay, &window);
@@ -1239,7 +1217,7 @@ fn install_drag(
                 Some(RegionDrag::New) => {
                     if (cx - sx).abs() > 4.0 || (cy - sy).abs() > 4.0 {
                         if s.settled.is_some() {
-                            s.clear_region();
+                            s.settled = None;
                         }
                     }
                     s.current = Some((cx, cy));
@@ -1279,7 +1257,6 @@ fn install_drag(
                 .borrow()
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(u128::MAX);
-            let tapped = dx.abs() < 4.0 && dy.abs() < 4.0 && s.settled.is_some() && held_ms < 300;
             if let Some((sx, sy)) = g.start_point() {
                 let (cx, cy) = (sx + dx, sy + dy);
                 match s.drag {
@@ -1301,6 +1278,15 @@ fn install_drag(
             }
             // Gesture over: back to idle so the settled rect's handles are interactive again.
             s.drag = None;
+            let inside_settled = g.start_point().is_some_and(|(sx, sy)| {
+                s.settled
+                    .is_some_and(|r| r.contains((sx + dx).round() as i32, (sy + dy).round() as i32))
+            });
+            let tapped = dx.abs() < 4.0
+                && dy.abs() < 4.0
+                && s.settled.is_some()
+                && inside_settled
+                && held_ms < 300;
             drop(s);
             redraw_all(&areas);
             if tapped {
@@ -1329,6 +1315,23 @@ fn install_drag(
             }
         });
     }
+    {
+        let selection = selection.clone();
+        let areas = areas.clone();
+        drag.connect_cancel(move |_, _| {
+            let mut s = selection.borrow_mut();
+            if s.mode == ModeKind::Region && s.owner == Some(monitor_index) {
+                s.drag = None;
+                if s.settled.is_none() {
+                    s.start = None;
+                    s.current = None;
+                    s.owner = None;
+                }
+                drop(s);
+                redraw_all(&areas);
+            }
+        });
+    }
     area.add_controller(drag);
 
     // 右键：有框先清掉，没框就退出截图。
@@ -1346,7 +1349,8 @@ fn install_drag(
         let right = gtk4::GestureClick::new();
         right.set_button(gtk4::gdk::BUTTON_SECONDARY);
         right.connect_pressed(move |_, _, _, _| {
-            if !clear_region_if_settled(&selection, &areas) {
+            let counting = countdown_source.borrow().is_some() || *finalised.borrow();
+            if counting || !clear_region_if_settled(&selection, &areas) {
                 cancel(
                     &tx,
                     &finalised,
@@ -1461,28 +1465,30 @@ fn install_hover_and_click(area: &SelectorOverlay, monitor_index: usize, shared:
         let selection = shared.selection.clone();
         let areas = shared.areas.clone();
         let clients = shared.clients.clone();
+        let toolbar = shared.host.toolbar().clone();
+        let finalised = shared.finalised.clone();
+        let countdown_source = shared.countdown_source.clone();
+        let pressed_selection = selection.clone();
+        let pressed_areas = areas.clone();
+        let pressed_clients = clients.clone();
         click.connect_pressed(move |_, _, x, y| {
-            let mode = selection.borrow().mode;
+            let mode = pressed_selection.borrow().mode;
             // Region mode arms its selection via drag; clicks are ignored here.
             if mode == ModeKind::Region {
                 return;
             }
-            let mut s = selection.borrow_mut();
+            let mut s = pressed_selection.borrow_mut();
             match mode {
                 ModeKind::Screen => {
                     s.selected_monitor = Some(monitor_index);
                 }
                 ModeKind::Window => {
                     let picked = local_to_logical(monitor_index, x, y).and_then(|(lx, ly)| {
-                        wm::window_at(&clients.borrow(), lx, ly).map(PickedWindow::from)
+                        wm::window_at(&pressed_clients.borrow(), lx, ly).map(PickedWindow::from)
                     });
                     if picked.is_some() {
                         s.selected_window = picked;
                     }
-                    // Click on empty space in Window mode: keep the previous selection (if
-                    // any) so accidentally missing a window doesn't blow away the user's
-                    // pick. A miss is visible — no window is outlined — so the user can
-                    // retry.
                 }
                 ModeKind::Full => {
                     // Implicit selection; nothing to update beyond the redraw triggered below.
@@ -1490,7 +1496,26 @@ fn install_hover_and_click(area: &SelectorOverlay, monitor_index: usize, shared:
                 ModeKind::Region => unreachable!(),
             }
             drop(s);
-            redraw_all(&areas);
+            redraw_all(&pressed_areas);
+        });
+        click.connect_released(move |_, n_press, x, y| {
+            if n_press != 1 || *finalised.borrow() || countdown_source.borrow().is_some() {
+                return;
+            }
+            let mode = selection.borrow().mode;
+            if mode == ModeKind::Region {
+                return;
+            }
+            if mode == ModeKind::Window {
+                let hit = local_to_logical(monitor_index, x, y).is_some_and(|(lx, ly)| {
+                    let guard = clients.borrow();
+                    wm::window_at(&guard, lx, ly).is_some()
+                });
+                if !hit {
+                    return;
+                }
+            }
+            toolbar.click_capture();
         });
     }
     area.add_controller(click);
@@ -1527,7 +1552,8 @@ fn install_keys(
     let torn_down = torn_down.clone();
     key.connect_key_pressed(move |_, k, _, modifiers| match k {
         gdk4::Key::Escape => {
-            if !clear_region_if_settled(&selection, &areas) {
+            let counting = countdown_source.borrow().is_some() || *finalised.borrow();
+            if counting || !clear_region_if_settled(&selection, &areas) {
                 cancel(
                     &tx,
                     &finalised,
@@ -2014,17 +2040,6 @@ mod imp {
             let outline_hover = self.style.borrow().outline_hover.to_rgba();
             let label_color = self.style.borrow().label.to_rgba();
 
-            {
-                // 当前截图模式，画在提示上方。
-                let mode_name = match state.mode {
-                    ModeKind::Full => fl!("toolbar-mode-full"),
-                    ModeKind::Screen => fl!("toolbar-mode-screen"),
-                    ModeKind::Window => fl!("toolbar-mode-window"),
-                    ModeKind::Region => fl!("toolbar-mode-region"),
-                };
-                self.draw_mode_badge(snapshot, w, h, &mode_name, &outline);
-            }
-
             match state.mode {
                 ModeKind::Region => {
                     let rect_here = match state.owner {
@@ -2213,6 +2228,16 @@ mod imp {
                 }
             }
 
+            if self.countdown.get().is_none() {
+                let mode_name = match state.mode {
+                    ModeKind::Full => fl!("toolbar-mode-full"),
+                    ModeKind::Screen => fl!("toolbar-mode-screen"),
+                    ModeKind::Window => fl!("toolbar-mode-window"),
+                    ModeKind::Region => fl!("toolbar-mode-region"),
+                };
+                self.draw_mode_badge(snapshot, w, h, &mode_name, &label_color);
+            }
+
             // Countdown overlay: drawn last so it sits above the mode-specific veil and
             // selection chrome. The selection rectangle and its outline stay visible
             // underneath so the user sees exactly what is about to be captured.
@@ -2248,7 +2273,7 @@ mod imp {
             let y = (h - box_h) / 2.0;
             let r = (box_h / 2.0).min(20.0);
 
-            let mut pb = gtk4::gsk::PathBuilder::new();
+            let pb = gtk4::gsk::PathBuilder::new();
             pb.move_to(x + r, y);
             pb.line_to(x + box_w - r, y);
             pb.quad_to(x + box_w, y, x + box_w, y + r);
@@ -2282,6 +2307,9 @@ mod imp {
             let desc = pango::FontDescription::from_string("Sans 14");
             layout.set_font_description(Some(&desc));
             layout.set_text(text);
+            let max_w = (w - 32.0).max(64.0) as i32;
+            layout.set_width(max_w * pango::SCALE);
+            layout.set_ellipsize(pango::EllipsizeMode::End);
             let (lw, _lh) = layout.pixel_size();
             let x = ((w - lw as f32) / 2.0).max(8.0);
             snapshot.save();

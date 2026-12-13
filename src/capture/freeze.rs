@@ -247,13 +247,24 @@ pub fn orient(img: &CapturedImage) -> Option<FrozenSlice> {
         } else {
             (width, height)
         };
-        if dimension_error((width, height), expected) == 0
-            && dimension_error(rotated, expected) != 0
+        let exact_upright = expected.0 != expected.1
+            && dimension_error((width, height), expected) == 0
+            && dimension_error(rotated, expected) != 0;
+        let orientation_disagrees = expected.0 != expected.1
+            && transform.swaps_axes()
+            && width != height
+            && ((width > height && expected.0 < expected.1)
+                || (width < height && expected.0 > expected.1))
+            && !((rotated.0 > rotated.1 && expected.0 < expected.1)
+                || (rotated.0 < rotated.1 && expected.0 > expected.1));
+        if exact_upright || orientation_disagrees
         {
             tracing::debug!(
                 buffer = ?(width, height),
                 expected = ?expected,
                 transform = ?transform,
+                exact_upright,
+                orientation_disagrees,
                 "freeze: buffer is already upright; ignoring the announced transform"
             );
             transform = OutputTransform::Normal;
@@ -271,12 +282,16 @@ pub fn orient(img: &CapturedImage) -> Option<FrozenSlice> {
     match transform {
         // Fast path: an unrotated buffer is a straight row-by-row copy (dropping the capture
         // stride's padding). A single memcpy-ish pass instead of a per-pixel match, which is
-        // what made 2 × 1440p freezes noticeable on the main thread before.
+        // what made 2 × 1440p freezes noticeable on the main thread before; force alpha = 0xFF
+        // inline to avoid a second full-buffer sweep.
         OutputTransform::Normal => {
             for y in 0..height {
                 let src_row = &img.pixels[y * stride..y * stride + width * 4];
                 let dst_row = &mut out[y * dst_stride..y * dst_stride + width * 4];
                 dst_row.copy_from_slice(src_row);
+                for pixel in dst_row.as_chunks_mut::<4>().0 {
+                    pixel[3] = 0xFF;
+                }
             }
         }
         _ => {
@@ -287,17 +302,10 @@ pub fn orient(img: &CapturedImage) -> Option<FrozenSlice> {
                     let si = x * 4;
                     let di = dy * dst_stride + dx * 4;
                     out[di..di + 3].copy_from_slice(&src_row[si..si + 3]);
+                    out[di + 3] = 0xFF;
                 }
             }
         }
-    }
-
-    // The screencopy format is XRGB/ARGB: the high byte is either padding or the possibly
-    // uninitialised alpha channel. Force it fully opaque — a transparent freeze frame would
-    // let the live desktop show through again. One linear pass over the finished slice covers
-    // both the fast and the rotating path.
-    for pixel in out.as_chunks_mut::<4>().0 {
-        pixel[3] = 0xFF;
     }
 
     Some(FrozenSlice {

@@ -176,6 +176,10 @@ fn dispatch_or_timeout(
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
+                if remaining_until(deadline, Instant::now()).is_none() {
+                    drop(guard);
+                    return Err(CaptureError::Timeout(SCREENCOPY_FRAME_TIMEOUT).into());
+                }
                 continue;
             }
             drop(guard);
