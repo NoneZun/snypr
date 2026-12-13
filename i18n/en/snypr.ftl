@@ -48,9 +48,9 @@ toolbar-color-dialog-title = Pick a Color
 ## Selector hints
 selector-hint-region-empty = Drag to select a region — Enter to confirm, Esc to cancel
 selector-hint-region-size = { $width } × { $height } — Enter to confirm, Esc to cancel
-selector-hint-full = Full desktop — Enter to confirm, Esc to cancel
-selector-hint-screen-selected = Screen selected — Enter to confirm, Esc to cancel
-selector-hint-screen-pick = Click a screen — Enter to confirm, Esc to cancel
+selector-hint-full = All displays — Enter to confirm, Esc to cancel
+selector-hint-screen-selected = Active display — Enter to confirm, Esc to cancel
+selector-hint-screen-pick = Active display — Enter to confirm, Esc to cancel
 selector-hint-window-class-title = { $class }: { $title } — Enter to confirm, Esc to cancel
 selector-hint-window-class = { $class } — Enter to confirm, Esc to cancel
 selector-hint-window-title = { $title } — Enter to confirm, Esc to cancel

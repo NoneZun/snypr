@@ -48,9 +48,9 @@ toolbar-color-dialog-title = Choisir une couleur
 ## Aides du sélecteur
 selector-hint-region-empty = Glissez pour sélectionner une région — Entrée pour valider, Échap pour annuler
 selector-hint-region-size = { $width } × { $height } — Entrée pour valider, Échap pour annuler
-selector-hint-full = Bureau entier — Entrée pour valider, Échap pour annuler
-selector-hint-screen-selected = Écran sélectionné — Entrée pour valider, Échap pour annuler
-selector-hint-screen-pick = Cliquez sur un écran — Entrée pour valider, Échap pour annuler
+selector-hint-full = Tous les écrans — Entrée pour valider, Échap pour annuler
+selector-hint-screen-selected = Écran actif — Entrée pour valider, Échap pour annuler
+selector-hint-screen-pick = Écran actif — Entrée pour valider, Échap pour annuler
 selector-hint-window-class-title = { $class } : { $title } — Entrée pour valider, Échap pour annuler
 selector-hint-window-class = { $class } — Entrée pour valider, Échap pour annuler
 selector-hint-window-title = { $title } — Entrée pour valider, Échap pour annuler

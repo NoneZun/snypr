@@ -45,9 +45,9 @@ toolbar-color-dialog-title = 选择颜色
 ## 选择器提示
 selector-hint-region-empty = 拖动选择区域 — 回车/左键 确认，右键/Esc 取消
 selector-hint-region-size = { $width } × { $height } — 回车/左键 确认，右键/Esc 取消
-selector-hint-full = 整个桌面 — 回车/左键 确认，右键/Esc 取消
-selector-hint-screen-selected = 已选中屏幕 — 回车/左键 确认，右键/Esc 取消
-selector-hint-screen-pick = 点击一个屏幕 — 回车/左键 确认，右键/Esc 取消
+selector-hint-full = 所有显示器 — 回车/左键 确认，右键/Esc 取消
+selector-hint-screen-selected = 当前激活的显示器 — 回车/左键 确认，右键/Esc 取消
+selector-hint-screen-pick = 当前激活的显示器 — 回车/左键 确认，右键/Esc 取消
 selector-hint-window-class-title = { $class }：{ $title } — 回车/左键 确认，右键/Esc 取消
 selector-hint-window-class = { $class } — 回车/左键 确认，右键/Esc 取消
 selector-hint-window-title = { $title } — 回车/左键 确认，右键/Esc 取消

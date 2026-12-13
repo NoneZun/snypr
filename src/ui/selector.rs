@@ -317,14 +317,19 @@ fn frozen_texture(slice: &FrozenSlice) -> gtk4::gdk::Texture {
     // `Arc<[u8]>` instead. The texture and the slice then share the same buffer, which is fine:
     // slices are immutable once oriented.
     let bytes = glib::Bytes::from_owned(slice.pixels.clone());
-    gtk4::gdk::MemoryTexture::new(
+    let tex = gtk4::gdk::MemoryTexture::new(
         slice.width as i32,
         slice.height as i32,
         format,
         &bytes,
         slice.stride as usize,
-    )
-    .upcast()
+    );
+    // 附着冻结像素缓冲引用，供自适应柔光采样器按边界亮度调整色板。
+    unsafe {
+        tex.upcast_ref::<glib::Object>().set_data("snypr-frozen-pixels", slice.pixels.clone());
+        tex.upcast_ref::<glib::Object>().set_data("snypr-frozen-stride", slice.stride as usize);
+    }
+    tex.upcast()
 }
 
 /// Per-monitor descriptor needed by signal handlers.
@@ -1278,14 +1283,9 @@ fn install_drag(
             }
             // Gesture over: back to idle so the settled rect's handles are interactive again.
             s.drag = None;
-            let inside_settled = g.start_point().is_some_and(|(sx, sy)| {
-                s.settled
-                    .is_some_and(|r| r.contains((sx + dx).round() as i32, (sy + dy).round() as i32))
-            });
-            let tapped = dx.abs() < 4.0
-                && dy.abs() < 4.0
+            let tapped = dx.abs() <= 8.0
+                && dy.abs() <= 8.0
                 && s.settled.is_some()
-                && inside_settled
                 && held_ms < 300;
             drop(s);
             redraw_all(&areas);
@@ -1943,6 +1943,7 @@ impl Default for SelectorOverlay {
     }
 }
 
+
 mod imp {
     use super::*;
 
@@ -2046,76 +2047,102 @@ mod imp {
                         Some(idx) if idx == monitor_index => state.display_rect_local(),
                         _ => None,
                     };
-                    let Some((rx, ry, rw, rh)) = rect_here else {
-                        snapshot.append_color(&dim_full, &graphene::Rect::new(0.0, 0.0, w, h));
-                        self.draw_hint(
-                            snapshot,
-                            w,
-                            h,
-                            &fl!("selector-hint-region-empty"),
-                            &label_color,
-                        );
-                        return;
-                    };
-                    let (rx, ry, rw, rh) = (rx as f32, ry as f32, rw as f32, rh as f32);
-                    // Four dimmed strips around the selection.
-                    snapshot.append_color(&dim_strong, &graphene::Rect::new(0.0, 0.0, w, ry));
-                    snapshot.append_color(
-                        &dim_strong,
-                        &graphene::Rect::new(0.0, ry + rh, w, (h - (ry + rh)).max(0.0)),
-                    );
-                    snapshot.append_color(&dim_strong, &graphene::Rect::new(0.0, ry, rx, rh));
-                    snapshot.append_color(
-                        &dim_strong,
-                        &graphene::Rect::new(rx + rw, ry, (w - (rx + rw)).max(0.0), rh),
-                    );
+                    match rect_here {
+                        None => {
+                            snapshot.append_color(&dim_full, &graphene::Rect::new(0.0, 0.0, w, h));
+                            self.draw_hint(
+                                snapshot,
+                                w,
+                                h,
+                                &fl!("selector-hint-region-empty"),
+                                &label_color,
+                            );
+                        }
+                        Some((rx, ry, rw, rh)) => {
+                            let (rx, ry, rw, rh) = (rx as f32, ry as f32, rw as f32, rh as f32);
+                            // Four dimmed strips around the selection.
+                            snapshot.append_color(
+                                &dim_strong,
+                                &graphene::Rect::new(0.0, 0.0, w, ry),
+                            );
+                            snapshot.append_color(
+                                &dim_strong,
+                                &graphene::Rect::new(
+                                    0.0,
+                                    ry + rh,
+                                    w,
+                                    (h - (ry + rh)).max(0.0),
+                                ),
+                            );
+                            snapshot.append_color(
+                                &dim_strong,
+                                &graphene::Rect::new(0.0, ry, rx, rh),
+                            );
+                            snapshot.append_color(
+                                &dim_strong,
+                                &graphene::Rect::new(rx + rw, ry, (w - (rx + rw)).max(0.0), rh),
+                            );
 
-                    let pb = gtk4::gsk::PathBuilder::new();
-                    pb.add_rect(&graphene::Rect::new(rx + 0.5, ry + 0.5, rw - 1.0, rh - 1.0));
-                    let stroke = gtk4::gsk::Stroke::new(1.5);
-                    snapshot.append_stroke(&pb.to_path(), &stroke, &outline);
+                            let pb = gtk4::gsk::PathBuilder::new();
+                            pb.add_rect(&graphene::Rect::new(
+                                rx + 0.5,
+                                ry + 0.5,
+                                rw - 1.0,
+                                rh - 1.0,
+                            ));
+                            let stroke = gtk4::gsk::Stroke::new(1.5);
+                            snapshot.append_stroke(&pb.to_path(), &stroke, &outline);
 
-                    // Resize handles: white-filled squares bordered with the configured
-                    // selector outline color, drawn after the outline so they sit on top. Built
-                    // from the same widget-local rect via `select::box_handle_points` so the
-                    // drawn centers are pixel-identical to the hit-test in `install_drag`.
-                    let handle_rect = Rect {
-                        x: rx as i32,
-                        y: ry as i32,
-                        w: rw as u32,
-                        h: rh as u32,
-                    };
-                    let half = (select::HANDLE_DRAW / 2.0) as f32;
-                    let side = select::HANDLE_DRAW as f32;
-                    let white = gtk4::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-                    for (_, (hx, hy)) in select::box_handle_points(handle_rect) {
-                        let hr =
-                            graphene::Rect::new(hx as f32 - half, hy as f32 - half, side, side);
-                        snapshot.append_color(&white, &hr);
-                        let hb = gtk4::gsk::PathBuilder::new();
-                        hb.add_rect(&hr);
-                        snapshot.append_stroke(
-                            &hb.to_path(),
-                            &gtk4::gsk::Stroke::new(1.0),
-                            &outline,
-                        );
+                            // Resize handles: white-filled squares bordered with the configured
+                            // selector outline color, drawn after the outline so they sit on top. Built
+                            // from the same widget-local rect via `select::box_handle_points` so the
+                            // drawn centers are pixel-identical to the hit-test in `install_drag`.
+                            let handle_rect = Rect {
+                                x: rx as i32,
+                                y: ry as i32,
+                                w: rw as u32,
+                                h: rh as u32,
+                            };
+                            let half = (select::HANDLE_DRAW / 2.0) as f32;
+                            let side = select::HANDLE_DRAW as f32;
+                            let white = gtk4::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+                            for (_, (hx, hy)) in select::box_handle_points(handle_rect) {
+                                let hr = graphene::Rect::new(
+                                    hx as f32 - half,
+                                    hy as f32 - half,
+                                    side,
+                                    side,
+                                );
+                                snapshot.append_color(&white, &hr);
+                                let hb = gtk4::gsk::PathBuilder::new();
+                                hb.add_rect(&hr);
+                                snapshot.append_stroke(
+                                    &hb.to_path(),
+                                    &gtk4::gsk::Stroke::new(1.0),
+                                    &outline,
+                                );
+                            }
+
+                            let hint = fl!(
+                                "selector-hint-region-size",
+                                width = (rw as i32),
+                                height = (rh as i32),
+                            );
+                            let pango_ctx = self.obj().create_pango_context();
+                            let layout = pango::Layout::new(&pango_ctx);
+                            let desc = pango::FontDescription::from_string("Sans Bold 11");
+                            layout.set_font_description(Some(&desc));
+                            layout.set_text(&hint);
+                            let (_lw, lh) = layout.pixel_size();
+                            snapshot.save();
+                            snapshot.translate(&graphene::Point::new(
+                                rx + 6.0,
+                                ry + rh - 8.0 - lh as f32,
+                            ));
+                            snapshot.append_layout(&layout, &label_color);
+                            snapshot.restore();
+                        }
                     }
-
-                    let hint = fl!(
-                        "selector-hint-region-size",
-                        width = (rw as i32),
-                        height = (rh as i32),
-                    );
-                    let pango_ctx = self.obj().create_pango_context();
-                    let layout = pango::Layout::new(&pango_ctx);
-                    let desc = pango::FontDescription::from_string("Sans Bold 11");
-                    layout.set_font_description(Some(&desc));
-                    layout.set_text(&hint);
-                    let (_lw, lh) = layout.pixel_size();
-                    snapshot.save();
-                    snapshot.translate(&graphene::Point::new(rx + 6.0, ry + rh - 8.0 - lh as f32));
-                    snapshot.append_layout(&layout, &label_color);
-                    snapshot.restore();
                 }
                 ModeKind::Full => {
                     // Light dim across the whole desktop to signal "full grab pending".
@@ -2123,23 +2150,41 @@ mod imp {
                     self.draw_hint(snapshot, w, h, &fl!("selector-hint-full"), &label_color);
                 }
                 ModeKind::Screen => {
-                    let selected = state.selected_monitor == Some(monitor_index);
-                    let hovered = state.hover_monitor == Some(monitor_index);
-                    // Selected screen stays bright (dim_light) until the user picks a
-                    // different one; hovered (but not selected) screens get the same lift
-                    // as a hint. Everything else is fully dimmed.
-                    let dim = if selected || hovered {
+                    // 悬停时由当前悬停屏幕独占高亮，避免旧的 selected_monitor 与悬停屏幕同时亮起；
+                    // 未悬停时才以已选/默认聚焦屏幕作为当前高亮目标。
+                    let is_hovering = state.hover_monitor.is_some();
+                    let active_screen = if is_hovering {
+                        state.hover_monitor == Some(monitor_index)
+                    } else {
+                        state.selected_monitor == Some(monitor_index)
+                    };
+                    let dim = if active_screen {
                         dim_light
                     } else {
                         dim_strong
                     };
                     snapshot.append_color(&dim, &graphene::Rect::new(0.0, 0.0, w, h));
-                    if selected || hovered {
-                        let pb = gtk4::gsk::PathBuilder::new();
-                        pb.add_rect(&graphene::Rect::new(1.5, 1.5, w - 3.0, h - 3.0));
-                        let stroke = gtk4::gsk::Stroke::new(if selected { 4.0 } else { 2.0 });
-                        let color = if selected { &outline } else { &outline_hover };
-                        snapshot.append_stroke(&pb.to_path(), &stroke, color);
+                    if active_screen {
+                        let base_color = if is_hovering { outline_hover } else { outline };
+                        let line_w = if is_hovering { 5.0 } else { 5.5 };
+                        let adaptive_border = self.adaptive_selection_border_color(
+                            2.0,
+                            2.0,
+                            (w - 4.0).max(1.0),
+                            (h - 4.0).max(1.0),
+                            base_color,
+                            outline_hover,
+                            is_hovering,
+                        );
+                        self.append_bold_selection_border(
+                            snapshot,
+                            2.0,
+                            2.0,
+                            (w - 4.0).max(1.0),
+                            (h - 4.0).max(1.0),
+                            line_w,
+                            adaptive_border,
+                        );
                     }
                     let hint = if state.selected_monitor.is_some() {
                         fl!("selector-hint-screen-selected")
@@ -2149,18 +2194,10 @@ mod imp {
                     self.draw_hint(snapshot, w, h, &hint, &label_color);
                 }
                 ModeKind::Window => {
-                    // 选中的窗口（没有就看悬停的）不盖遮罩，只把四周压暗。
-                    // 鼠标下的窗口优先，没有悬停时才用已选中的那个。
-                    let hole = state
-                        .hover_window
-                        .as_ref()
-                        .and_then(|p| logical_to_local(monitor_index, &p.rect))
-                        .or_else(|| {
-                            state
-                                .selected_window
-                                .as_ref()
-                                .and_then(|p| logical_to_local(monitor_index, &p.rect))
-                        });
+                    // 方案 A：鼠标悬停窗口时，当前视觉目标切给悬停窗口，不再让原聚焦窗口同时强高亮；
+                    // 只有点击确认或未悬停时才以已选/初始聚焦窗口作目标。
+                    let active_window = state.hover_window.as_ref().or(state.selected_window.as_ref());
+                    let hole = active_window.and_then(|p| logical_to_local(monitor_index, &p.rect));
                     match hole {
                         Some((rx, ry, rw, rh)) => {
                             let (rx, ry, rw, rh) = (rx as f32, ry as f32, rw as f32, rh as f32);
@@ -2182,34 +2219,46 @@ mod imp {
                         }
                     }
 
-                    // Outline the hovered window (thin) and the selected window (thick), each
-                    // translated from compositor logical coords into this monitor's
-                    // widget-local space. Both can clip out of the widget — gsk's stroke
-                    // handles that naturally.
-                    if let Some(picked) = &state.hover_window
-                        && state
-                            .selected_window
-                            .as_ref()
-                            .is_none_or(|p| p.rect != picked.rect)
+                    // 加粗直角识别边框（外沿对齐目标窗口最外边，无柔光条）+ 左上角紧凑小标签。
+                    if let Some(picked) = active_window
                         && let Some((rx, ry, rw, rh)) =
                             logical_to_local(monitor_index, &picked.rect)
                     {
-                        let pb = gtk4::gsk::PathBuilder::new();
-                        pb.add_rect(&graphene::Rect::new(rx + 0.5, ry + 0.5, rw - 1.0, rh - 1.0));
-                        let stroke = gtk4::gsk::Stroke::new(2.0);
-                        snapshot.append_stroke(&pb.to_path(), &stroke, &outline_hover);
-                    }
-                    if let Some(picked) = &state.selected_window
-                        && let Some((rx, ry, rw, rh)) =
-                            logical_to_local(monitor_index, &picked.rect)
-                    {
-                        let pb = gtk4::gsk::PathBuilder::new();
-                        pb.add_rect(&graphene::Rect::new(rx + 0.5, ry + 0.5, rw - 1.0, rh - 1.0));
-                        let stroke = gtk4::gsk::Stroke::new(3.0);
-                        snapshot.append_stroke(&pb.to_path(), &stroke, &outline);
+                        let (rx, ry, rw, rh) = (rx as f32, ry as f32, rw as f32, rh as f32);
+                        let is_hovering = state.hover_window.is_some();
+                        let base_color = if is_hovering { outline_hover } else { outline };
+
+                        let adaptive_border = self.adaptive_selection_border_color(
+                            rx,
+                            ry,
+                            rw.max(1.0),
+                            rh.max(1.0),
+                            base_color,
+                            outline_hover,
+                            is_hovering,
+                        );
+                        self.append_bold_selection_border(
+                            snapshot,
+                            rx,
+                            ry,
+                            rw.max(1.0),
+                            rh.max(1.0),
+                            5.0,
+                            adaptive_border,
+                        );
+
+                        self.draw_window_corner_badge(
+                            snapshot,
+                            w,
+                            h,
+                            rx,
+                            ry,
+                            picked,
+                            &label_color,
+                        );
                     }
 
-                    let hint = match &state.selected_window {
+                    let hint = match active_window {
                         Some(p) if !p.class.is_empty() && !p.title.is_empty() => fl!(
                             "selector-hint-window-class-title",
                             class = p.class.as_str(),
@@ -2291,6 +2340,194 @@ mod imp {
             snapshot.save();
             snapshot.translate(&graphene::Point::new(x + pad_x, y + pad_y));
             snapshot.append_layout(&layout, color);
+            snapshot.restore();
+        }
+
+        /// 在当前目标窗口左上角绘制紧凑、低透明、不刺眼且尽量不遮挡画面的小标签。
+        /// 根据冻结背景边缘亮度与配置强调色推导加粗选中边框颜色：
+        /// - 暗底偏向清凉柔和的薄荷/冰川感（不刺眼）
+        /// - 亮底压低亮度并拉高不透明度，保证清晰不发虚
+        #[allow(clippy::too_many_arguments)]
+        fn adaptive_selection_border_color(
+            &self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            primary_color: gtk4::gdk::RGBA,
+            accent_color: gtk4::gdk::RGBA,
+            is_hovering: bool,
+        ) -> gtk4::gdk::RGBA {
+            let luma = self.sample_frozen_border_luma(x, y, w, h).unwrap_or(0.35);
+            let is_bright_bg = luma > 0.58;
+
+            let mut base = if is_hovering { accent_color } else { primary_color };
+            if is_bright_bg {
+                base.set_red((base.red() * 0.58).clamp(0.05, 0.85));
+                base.set_green((base.green() * 0.62).clamp(0.08, 0.85));
+                base.set_blue((base.blue() * 0.68).clamp(0.10, 0.90));
+            } else {
+                base.set_red((base.red() * 0.82 + 0.04).clamp(0.12, 0.92));
+                base.set_green((base.green() * 0.92 + 0.08).clamp(0.22, 0.95));
+                base.set_blue((base.blue() * 0.88 + 0.06).clamp(0.18, 0.95));
+            }
+
+            let border_alpha = if is_bright_bg {
+                (base.alpha() * 0.88).clamp(0.38, 0.92)
+            } else {
+                (base.alpha() * 0.80).clamp(0.25, 0.86)
+            };
+            base.set_alpha(border_alpha);
+            base
+        }
+
+        /// 从冻结底图纹理采样目标边界附近的平均亮度（0.0..=1.0）。
+        /// 无冻结底图或读取失败时返回 `None`，由调用方回退到默认暗底策略。
+        fn sample_frozen_border_luma(&self, x: f32, y: f32, w: f32, h: f32) -> Option<f32> {
+            let frozen_guard = self.frozen.borrow();
+            let tex = frozen_guard.as_ref()?;
+            let dl = tex.clone().downcast::<gtk4::gdk::MemoryTexture>().ok()?;
+            let tex_w = dl.width().max(1) as f32;
+            let tex_h = dl.height().max(1) as f32;
+            let view_w = self.obj().width().max(1) as f32;
+            let view_h = self.obj().height().max(1) as f32;
+            let pixels_arc = unsafe { dl.upcast_ref::<glib::Object>().data::<Arc<[u8]>>("snypr-frozen-pixels")? };
+            let stride = unsafe { dl.upcast_ref::<glib::Object>().data::<usize>("snypr-frozen-stride") }
+                .map(|p| unsafe { *p.as_ref() })
+                .unwrap_or((dl.width() as usize).saturating_mul(4))
+                .max(1);
+            let row_bytes: &[u8] = unsafe { pixels_arc.as_ref() }.as_ref();
+
+            let sx = tex_w / view_w;
+            let sy = tex_h / view_h;
+            let points = [
+                (x + w * 0.5, y),
+                (x + w * 0.5, y + h),
+                (x, y + h * 0.5),
+                (x + w, y + h * 0.5),
+            ];
+
+            let mut sum = 0.0f32;
+            let mut count = 0.0f32;
+            for (px, py) in points {
+                let ix = ((px * sx).round() as isize).clamp(0, (dl.width() - 1).max(0) as isize) as usize;
+                let iy = ((py * sy).round() as isize).clamp(0, (dl.height() - 1).max(0) as isize) as usize;
+                let offset = iy.saturating_mul(stride).saturating_add(ix.saturating_mul(4));
+                if offset + 2 < row_bytes.len() {
+                    let (r, g, b) = match dl.format() {
+                        gtk4::gdk::MemoryFormat::B8g8r8a8Premultiplied
+                        | gtk4::gdk::MemoryFormat::B8g8r8a8 => (
+                            row_bytes[offset + 2] as f32 / 255.0,
+                            row_bytes[offset + 1] as f32 / 255.0,
+                            row_bytes[offset] as f32 / 255.0,
+                        ),
+                        _ => (
+                            row_bytes[offset] as f32 / 255.0,
+                            row_bytes[offset + 1] as f32 / 255.0,
+                            row_bytes[offset + 2] as f32 / 255.0,
+                        ),
+                    };
+                    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    sum += luma;
+                    count += 1.0;
+                }
+            }
+            (count > 0.0).then_some(sum / count)
+        }
+
+        /// 绘制加粗直角识别边框（去掉柔光条，外沿严格对齐目标外边沿 `x..=x+w`、`y..=y+h`）。
+        fn append_bold_selection_border(
+            &self,
+            snapshot: &gtk4::Snapshot,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            border_width: f32,
+            border_color: gtk4::gdk::RGBA,
+        ) {
+            let bw = border_width.max(1.0);
+            let half = bw * 0.5;
+            let bpb = gtk4::gsk::PathBuilder::new();
+            bpb.add_rect(&graphene::Rect::new(
+                x + bw - half,
+                y + bw - half,
+                (w - bw).max(1.0),
+                (h - bw).max(1.0),
+            ));
+            snapshot.append_stroke(
+                &bpb.to_path(),
+                &gtk4::gsk::Stroke::new(bw),
+                &border_color,
+            );
+        }
+
+        fn draw_window_corner_badge(
+            &self,
+            snapshot: &gtk4::Snapshot,
+            mon_w: f32,
+            mon_h: f32,
+            rx: f32,
+            ry: f32,
+            picked: &PickedWindow,
+            color: &gtk4::gdk::RGBA,
+        ) {
+            let mut label = if !picked.class.is_empty() && !picked.title.is_empty() {
+                format!("{} · {}", picked.class, picked.title)
+            } else if !picked.class.is_empty() {
+                picked.class.clone()
+            } else if !picked.title.is_empty() {
+                picked.title.clone()
+            } else {
+                fl!("selector-hint-window-selected")
+            };
+            let char_limit = 36;
+            if label.chars().count() > char_limit {
+                let truncated: String = label.chars().take(char_limit).collect();
+                label = format!("{truncated}…");
+            }
+
+            let pango_ctx = self.obj().create_pango_context();
+            let layout = pango::Layout::new(&pango_ctx);
+            let desc = pango::FontDescription::from_string("Sans 11");
+            layout.set_font_description(Some(&desc));
+            layout.set_text(&label);
+            let (lw, lh) = layout.pixel_size();
+            let pad_x = 8.0f32;
+            let pad_y = 4.0f32;
+            let box_w = (lw as f32 + pad_x * 2.0).min((mon_w - 16.0).max(40.0));
+            let box_h = (lh as f32 + pad_y * 2.0).max(16.0);
+
+            // 优先放在窗口左上角外沿上方，若上方空间不足则贴在窗口左上角内侧边角并做屏幕边界钳制。
+            let bx = rx.clamp(8.0, (mon_w - box_w - 8.0).max(8.0));
+            let above_y = ry - box_h - 4.0;
+            let by = if above_y >= 8.0 {
+                above_y
+            } else {
+                ry.clamp(8.0, (mon_h - box_h - 8.0).max(8.0))
+            };
+
+            let r = 6.0f32.min(box_h / 2.0);
+            let pb = gtk4::gsk::PathBuilder::new();
+            pb.move_to(bx + r, by);
+            pb.line_to(bx + box_w - r, by);
+            pb.quad_to(bx + box_w, by, bx + box_w, by + r);
+            pb.line_to(bx + box_w, by + box_h - r);
+            pb.quad_to(bx + box_w, by + box_h, bx + box_w - r, by + box_h);
+            pb.line_to(bx + r, by + box_h);
+            pb.quad_to(bx, by + box_h, bx, by + box_h - r);
+            pb.line_to(bx, by + r);
+            pb.quad_to(bx, by, bx + r, by);
+            pb.close();
+
+            let bg = gtk4::gdk::RGBA::new(0.08, 0.09, 0.11, 0.52);
+            snapshot.append_fill(&pb.to_path(), gtk4::gsk::FillRule::Winding, &bg);
+
+            let mut fg = *color;
+            fg.set_alpha((fg.alpha() * 0.85).clamp(0.2, 0.92));
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(bx + pad_x, by + pad_y));
+            snapshot.append_layout(&layout, &fg);
             snapshot.restore();
         }
 
