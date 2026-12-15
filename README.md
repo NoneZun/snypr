@@ -113,6 +113,19 @@ paru -S snypr-git   # built from the main branch
 `snypr-bin` is the recommended path: it installs the binary published with each
 release, along with the desktop entries, icons and manpage.
 
+#### Personal build (`snypr-personal-git`) via `makepkg` & `pacman`
+
+To install and manage the personal `personal` branch (`v0.4.1-personal.4`) on Arch Linux via `pacman` (skipping headless UI tests when no `DISPLAY` or `WAYLAND_DISPLAY` is set):
+
+```sh
+cd ~/pkgbuild/snypr-personal
+makepkg -sf --nocheck
+sudo rm -f /usr/bin/snypr
+sudo pacman -U ~/pkgbuild/snypr-personal/snypr-personal-git-*.pkg.tar.zst
+```
+
+Verify with `pacman -Qs snypr-personal-git` and `snypr --version`.
+
 ### Other distributions
 
 Ubuntu packaging is planned through
